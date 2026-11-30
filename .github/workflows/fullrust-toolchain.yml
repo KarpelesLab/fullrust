@@ -97,9 +97,12 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
+          # Ubuntu 26.04 turned qemu-user-static into a virtual package
+          # (provided by qemu-user-binfmt); install whichever is real here.
+          qemu="qemu-user-static binfmt-support"
+          apt-cache show qemu-user-static 2>/dev/null | grep -q '^Version:' || qemu=qemu-user-binfmt
           sudo apt-get install -y --no-install-recommends \
-            python3 cmake ninja-build clang git build-essential \
-            qemu-user-static binfmt-support
+            python3 cmake ninja-build clang git build-essential $qemu
           # The gate runs aarch64/armv7 test binaries directly through
           # binfmt_misc (not an explicit qemu prefix), so tests that exec
           # themselves work too. Make sure the handlers are registered.
