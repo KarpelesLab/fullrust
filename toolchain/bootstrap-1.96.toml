@@ -7,9 +7,10 @@ change-id = "ignore"
 
 [llvm]
 # CI LLVM artifacts are expired for this release tag, so build LLVM from source
-# once (cached thereafter). Keep it lean: only the x86 backend is needed.
+# once (cached thereafter). Keep it lean: only the backends for the fullrust
+# targets are built — X86 (x86_64, i686), AArch64 (aarch64) and ARM (armv7).
 download-ci-llvm = false
-targets = "X86"
+targets = "X86;AArch64;ARM"
 ninja = true
 
 [build]
