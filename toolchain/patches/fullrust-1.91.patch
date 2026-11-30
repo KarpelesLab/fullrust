@@ -6802,10 +6802,10 @@ index fe8ec1dbb..fd305bf7d 100644
              pub use unsupported::*;
 diff --git a/library/std/src/sys/net/connection/fullrust.rs b/library/std/src/sys/net/connection/fullrust.rs
 new file mode 100644
-index 000000000..f5c323be2
+index 000000000..fde6c688a
 --- /dev/null
 +++ b/library/std/src/sys/net/connection/fullrust.rs
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1213 @@
 +//! TCP/UDP sockets and DNS for the fullrust target, on raw Linux syscalls.
 +//!
 +//! A single `Socket` (an owned [`FileDesc`]) backs `TcpStream`, `TcpListener`,
@@ -6857,6 +6857,20 @@ index 000000000..f5c323be2
 +const SO_RCVTIMEO: usize = 66;
 +#[cfg(target_pointer_width = "32")]
 +const SO_SNDTIMEO: usize = 67;
++const ENOPROTOOPT: i32 = 92;
++
++/// On 32-bit targets, the legacy (32-bit `timeval`) option for a time64
++/// `SO_*TIMEO_NEW` one: kernels before 5.1, and emulators such as older
++/// qemu-user, only have the legacy form and reject the new one with
++/// `ENOPROTOOPT`. (glibc falls back the same way.)
++fn old_timeo(opt: c_int) -> Option<usize> {
++    match opt {
++        _ if cfg!(target_pointer_width = "64") => None,
++        66 => Some(20),
++        67 => Some(21),
++        _ => None,
++    }
++}
 +const TCP_NODELAY: usize = 1;
 +const IP_TTL: usize = 2;
 +const IP_MULTICAST_TTL: usize = 33;
@@ -7197,11 +7211,23 @@ index 000000000..f5c323be2
 +            }
 +            None => [0, 0],
 +        };
-+        self.setsockopt(SOL_SOCKET, opt as usize, tv)
++        match self.setsockopt(SOL_SOCKET, opt as usize, tv) {
++            Err(e) if e.raw_os_error() == Some(ENOPROTOOPT) && old_timeo(opt).is_some() => {
++                let tv32 = [tv[0].min(i32::MAX as i64) as i32, tv[1] as i32];
++                self.setsockopt(SOL_SOCKET, old_timeo(opt).unwrap(), tv32)
++            }
++            r => r,
++        }
 +    }
 +
 +    pub fn timeout(&self, opt: c_int) -> io::Result<Option<Duration>> {
-+        let tv: [i64; 2] = self.getsockopt(SOL_SOCKET, opt as usize)?;
++        let tv: [i64; 2] = match self.getsockopt(SOL_SOCKET, opt as usize) {
++            Err(e) if e.raw_os_error() == Some(ENOPROTOOPT) && old_timeo(opt).is_some() => {
++                let tv32: [i32; 2] = self.getsockopt(SOL_SOCKET, old_timeo(opt).unwrap())?;
++                [tv32[0] as i64, tv32[1] as i64]
++            }
++            r => r?,
++        };
 +        if tv[0] == 0 && tv[1] == 0 {
 +            Ok(None)
 +        } else {

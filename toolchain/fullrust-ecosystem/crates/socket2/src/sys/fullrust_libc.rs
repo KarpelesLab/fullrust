@@ -297,9 +297,39 @@ pub(crate) unsafe fn getsockopt(
     val: *mut c_void,
     len: *mut socklen_t,
 ) -> c_int {
-    unsafe {
+    let r = unsafe {
         sc(nr::GETSOCKOPT, fd as usize, level as usize, name as usize, val as usize, len as usize, 0)
-            as c_int
+    };
+    match old_timeo(level, name) {
+        Some(old) if r == -92 && unsafe { *len } as usize >= 16 => {
+            let mut tv32 = [0i32; 2];
+            let mut len32: socklen_t = 8;
+            let r = unsafe {
+                sc(nr::GETSOCKOPT, fd as usize, level as usize, old, tv32.as_mut_ptr() as usize,
+                    &mut len32 as *mut socklen_t as usize, 0)
+            };
+            if r == 0 {
+                unsafe {
+                    *(val as *mut [i64; 2]) = [tv32[0] as i64, tv32[1] as i64];
+                    *len = 16;
+                }
+            }
+            r as c_int
+        }
+        _ => r as c_int,
+    }
+}
+
+/// On 32-bit targets, the legacy (32-bit `timeval`) option behind a time64
+/// `SO_*TIMEO_NEW` one: kernels before 5.1 and older qemu-user reject the new
+/// option with `ENOPROTOOPT`, so the timeout calls fall back to it (as glibc
+/// does).
+fn old_timeo(level: c_int, name: c_int) -> Option<usize> {
+    match (level, name) {
+        _ if cfg!(target_pointer_width = "64") => None,
+        (1, 66) => Some(20),
+        (1, 67) => Some(21),
+        _ => None,
     }
 }
 pub(crate) unsafe fn setsockopt(
@@ -309,9 +339,19 @@ pub(crate) unsafe fn setsockopt(
     val: *const c_void,
     len: socklen_t,
 ) -> c_int {
-    unsafe {
+    let r = unsafe {
         sc(nr::SETSOCKOPT, fd as usize, level as usize, name as usize, val as usize, len as usize, 0)
-            as c_int
+    };
+    match old_timeo(level, name) {
+        Some(old) if r == -92 && len as usize >= 16 => {
+            let tv = unsafe { *(val as *const [i64; 2]) };
+            let tv32 = [tv[0].min(i32::MAX as i64) as i32, tv[1] as i32];
+            unsafe {
+                sc(nr::SETSOCKOPT, fd as usize, level as usize, old, tv32.as_ptr() as usize, 8, 0)
+                    as c_int
+            }
+        }
+        _ => r as c_int,
     }
 }
 pub(crate) unsafe fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
