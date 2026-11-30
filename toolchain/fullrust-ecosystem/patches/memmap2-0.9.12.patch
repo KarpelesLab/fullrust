@@ -1,0 +1,922 @@
+# fullrust support for memmap2 0.9.12 — route target_os = "fullrust" through
+# memmap2's own unix backend (unix.rs + advice.rs: mmap/mmap64 incl. offsets
+# past 4 GiB on 32-bit, msync, mprotect, madvise, mremap, mlock, memfd-seal and
+# fs-verity checks) exactly as on Linux. Pristine memmap2 sends any non-unix,
+# non-windows OS to stub.rs, whose every map fails with "unsupported".
+# Rules: patches/fullrust-cfg.py cfg broadening over src/*.rs, plus a private
+# raw-syscall `libc` shim (src/fullrust_libc.rs) imported as `libc` where the
+# Linux paths use it. No libc dependency. The shim keeps the libc convention
+# (-1 / MAP_FAILED) and records the error in a thread-local, so unix.rs's 9
+# `io::Error::last_os_error()` sites call a local `last_os_error()` that reads
+# it on fullrust and is `io::Error::last_os_error()` elsewhere.
+# Correct for every fullrust architecture (x86_64, i686, aarch64, armv7):
+# 32-bit uses mmap2 (offset in 4096-byte units); the page size comes from
+# AT_PAGESZ in /proc/self/auxv (4096 if unreadable).
+# Applied on top of crates.io memmap2 0.9.12 (vendored in crates/memmap2/).
+
+diff -ruN a/src/advice.rs b/src/advice.rs
+--- a/src/advice.rs
++++ b/src/advice.rs
+@@ -1,3 +1,6 @@
++#[cfg(target_os = "fullrust")]
++use crate::libc;
++
+ /// Values supported by [`Mmap::advise`][crate::Mmap::advise] and [`MmapMut::advise`][crate::MmapMut::advise] functions.
+ ///
+ /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+@@ -36,14 +39,14 @@
+     /// the parent writes to it after a fork(2).  (Such page
+     /// relocations cause problems for hardware that DMAs into the
+     /// page.)
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     DontFork = libc::MADV_DONTFORK,
+ 
+     /// **MADV_DOFORK** - Linux only (since Linux 2.6.16)
+     ///
+     /// Undo the effect of MADV_DONTFORK, restoring the default
+     /// behavior, whereby a mapping is inherited across fork(2).
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     DoFork = libc::MADV_DOFORK,
+ 
+     /// **MADV_MERGEABLE** - Linux only (since Linux 2.6.32)
+@@ -66,7 +69,7 @@
+     /// The MADV_MERGEABLE and MADV_UNMERGEABLE operations are
+     /// available only if the kernel was configured with
+     /// CONFIG_KSM.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     Mergeable = libc::MADV_MERGEABLE,
+ 
+     /// **MADV_UNMERGEABLE** - Linux only (since Linux 2.6.32)
+@@ -75,7 +78,7 @@
+     /// the specified address range; KSM unmerges whatever pages
+     /// it had merged in the address range specified by addr and
+     /// length.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     Unmergeable = libc::MADV_UNMERGEABLE,
+ 
+     /// **MADV_HUGEPAGE** - Linux only (since Linux 2.6.38)
+@@ -114,14 +117,14 @@
+     /// The MADV_HUGEPAGE and MADV_NOHUGEPAGE operations are
+     /// available only if the kernel was configured with
+     /// CONFIG_TRANSPARENT_HUGEPAGE.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     HugePage = libc::MADV_HUGEPAGE,
+ 
+     /// **MADV_NOHUGEPAGE** - Linux only (since Linux 2.6.38)
+     ///
+     /// Ensures that memory in the address range specified by addr
+     /// and length will not be backed by transparent hugepages.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     NoHugePage = libc::MADV_NOHUGEPAGE,
+ 
+     /// **MADV_DONTDUMP** - Linux only (since Linux 3.4)
+@@ -133,13 +136,13 @@
+     /// **MADV_DONTDUMP** takes precedence over the bit mask that is
+     /// set via the `/proc/[pid]/coredump_filter` file (see
+     /// core(5)).
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     DontDump = libc::MADV_DONTDUMP,
+ 
+     /// **MADV_DODUMP** - Linux only (since Linux 3.4)
+     ///
+     /// Undo the effect of an earlier MADV_DONTDUMP.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     DoDump = libc::MADV_DODUMP,
+ 
+     /// **MADV_HWPOISON** - Linux only (since Linux 2.6.32)
+@@ -154,7 +157,7 @@
+     /// This feature is intended for testing of memory error-
+     /// handling code; it is available only if the kernel was
+     /// configured with CONFIG_MEMORY_FAILURE.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     HwPoison = libc::MADV_HWPOISON,
+ 
+     /// **MADV_POPULATE_READ** - Linux only (since Linux 5.14)
+@@ -189,7 +192,7 @@
+     ///
+     /// Note  that with MADV_POPULATE_READ, the process can be killed
+     /// at any moment when the system runs out of memory.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     PopulateRead = libc::MADV_POPULATE_READ,
+ 
+     /// **MADV_POPULATE_WRITE** - Linux only (since Linux 5.14)
+@@ -221,7 +224,7 @@
+     ///
+     /// Note that with MADV_POPULATE_WRITE, the process can be killed
+     /// at any moment when the system runs out of memory.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     PopulateWrite = libc::MADV_POPULATE_WRITE,
+ 
+     /// **MADV_ZERO_WIRED_PAGES** - Darwin only
+@@ -319,7 +322,7 @@
+     /// Using the returned value with conceptually write to the
+     /// mapped pages, i.e. borrowing the mapping while the pages
+     /// are still being freed results in undefined behaviour.
+-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
++    #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_vendor = "apple"))]
+     Free = libc::MADV_FREE,
+ 
+     /// **MADV_REMOVE** - Linux only (since Linux 2.6.16)
+@@ -346,7 +349,7 @@
+     /// Using the returned value with conceptually write to the
+     /// mapped pages, i.e. borrowing the mapping when the pages
+     /// are freed results in undefined behaviour.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     Remove = libc::MADV_REMOVE,
+ 
+     /// **MADV_FREE_REUSABLE** - Darwin only
+@@ -383,7 +386,7 @@
+ // MADV_COLD  (since Linux 5.4)
+ // MADV_PAGEOUT  (since Linux 5.4)
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+ impl Advice {
+     /// Performs a runtime check if this advice is supported by the kernel.
+     /// Only supported on Linux. See the [`madvise(2)`] man page.
+@@ -394,7 +397,7 @@
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+ impl UncheckedAdvice {
+     /// Performs a runtime check if this advice is supported by the kernel.
+     /// Only supported on Linux. See the [`madvise(2)`] man page.
+@@ -407,7 +410,7 @@
+ 
+ #[cfg(test)]
+ mod tests {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     #[test]
+     fn test_is_supported() {
+         use super::*;
+diff -ruN a/src/fullrust_libc.rs b/src/fullrust_libc.rs
+--- a/src/fullrust_libc.rs
++++ b/src/fullrust_libc.rs
+@@ -0,0 +1,220 @@
++//! A private, minimal stand-in for the `libc` crate on the `fullrust` target.
++//!
++//! `fullrust` (`{x86_64,i686,aarch64}-unknown-linux-fullrust`,
++//! `armv7-unknown-linux-fullrusteabihf`) is the Linux kernel ABI with no C
++//! library, so memmap2's ordinary Linux code (`unix.rs`, `advice.rs`) is
++//! compiled unchanged and resolves its `libc::…` paths to this module. It
++//! supplies exactly the types, constants and functions those paths use, with
++//! the Linux values (identical on all four architectures). The functions are
++//! raw system calls through fullrust std's `std::os::fullrust::syscall`, whose
++//! `nr` table is the target architecture's own.
++//!
++//! The functions keep the libc convention (`-1` / `MAP_FAILED` on failure).
++//! There is no C `errno`, so the failing call's error is kept in a private
++//! thread-local and `unix.rs` reads it back through [`last_os_error`] instead
++//! of `io::Error::last_os_error()`.
++#![allow(dead_code, non_camel_case_types, non_upper_case_globals, clippy::missing_safety_doc)]
++
++use std::cell::Cell;
++use std::io;
++use std::os::fullrust::syscall::{self as sc, nr};
++
++pub(crate) type c_int = core::ffi::c_int;
++pub(crate) type c_ulong = core::ffi::c_ulong;
++pub(crate) type c_void = core::ffi::c_void;
++pub(crate) type size_t = usize;
++pub(crate) type off_t = isize;
++pub(crate) type off64_t = i64;
++
++// errno -------------------------------------------------------------------
++
++thread_local! {
++    static ERRNO: Cell<i32> = const { Cell::new(0) };
++}
++
++/// The error of the last failed call made through this module on this thread.
++pub(crate) fn last_os_error() -> io::Error {
++    io::Error::from_raw_os_error(ERRNO.with(Cell::get))
++}
++
++fn fail(e: io::Error) {
++    ERRNO.with(|c| c.set(e.raw_os_error().unwrap_or(EINVAL)));
++}
++
++/// libc-style `int` result: the value, or `-1` with the error recorded.
++fn int(r: io::Result<usize>) -> c_int {
++    match r {
++        Ok(v) => v as c_int,
++        Err(e) => {
++            fail(e);
++            -1
++        }
++    }
++}
++
++/// libc-style pointer result: the address, or `MAP_FAILED` with the error recorded.
++fn ptr(r: io::Result<usize>) -> *mut c_void {
++    match r {
++        Ok(v) => v as *mut c_void,
++        Err(e) => {
++            fail(e);
++            MAP_FAILED
++        }
++    }
++}
++
++// Constants (Linux generic values: x86_64, i686, aarch64, armv7) ----------
++
++pub(crate) const EINVAL: c_int = 22;
++pub(crate) const EOVERFLOW: c_int = 75;
++
++pub(crate) const PROT_READ: c_int = 0x1;
++pub(crate) const PROT_WRITE: c_int = 0x2;
++pub(crate) const PROT_EXEC: c_int = 0x4;
++
++pub(crate) const MAP_SHARED: c_int = 0x01;
++pub(crate) const MAP_PRIVATE: c_int = 0x02;
++pub(crate) const MAP_ANON: c_int = 0x20;
++pub(crate) const MAP_NORESERVE: c_int = 0x4000;
++pub(crate) const MAP_POPULATE: c_int = 0x8000;
++pub(crate) const MAP_STACK: c_int = 0x20000;
++pub(crate) const MAP_HUGETLB: c_int = 0x40000;
++pub(crate) const MAP_HUGE_SHIFT: c_int = 26;
++pub(crate) const MAP_HUGE_MASK: c_int = 0x3f;
++pub(crate) const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
++
++pub(crate) const MREMAP_MAYMOVE: c_int = 1;
++
++pub(crate) const MS_ASYNC: c_int = 1;
++pub(crate) const MS_SYNC: c_int = 4;
++
++pub(crate) const MADV_NORMAL: c_int = 0;
++pub(crate) const MADV_RANDOM: c_int = 1;
++pub(crate) const MADV_SEQUENTIAL: c_int = 2;
++pub(crate) const MADV_WILLNEED: c_int = 3;
++pub(crate) const MADV_DONTNEED: c_int = 4;
++pub(crate) const MADV_FREE: c_int = 8;
++pub(crate) const MADV_REMOVE: c_int = 9;
++pub(crate) const MADV_DONTFORK: c_int = 10;
++pub(crate) const MADV_DOFORK: c_int = 11;
++pub(crate) const MADV_MERGEABLE: c_int = 12;
++pub(crate) const MADV_UNMERGEABLE: c_int = 13;
++pub(crate) const MADV_HUGEPAGE: c_int = 14;
++pub(crate) const MADV_NOHUGEPAGE: c_int = 15;
++pub(crate) const MADV_DONTDUMP: c_int = 16;
++pub(crate) const MADV_DODUMP: c_int = 17;
++pub(crate) const MADV_POPULATE_READ: c_int = 22;
++pub(crate) const MADV_POPULATE_WRITE: c_int = 23;
++pub(crate) const MADV_HWPOISON: c_int = 100;
++
++pub(crate) const F_GET_SEALS: c_int = 1034;
++pub(crate) const F_SEAL_SHRINK: c_int = 0x0002;
++pub(crate) const F_SEAL_WRITE: c_int = 0x0008;
++
++pub(crate) const _SC_PAGESIZE: c_int = 30;
++
++// Functions ---------------------------------------------------------------
++
++pub(crate) unsafe fn mmap64(
++    addr: *mut c_void,
++    len: size_t,
++    prot: c_int,
++    flags: c_int,
++    fd: c_int,
++    off: off64_t,
++) -> *mut c_void {
++    #[cfg(target_pointer_width = "64")]
++    let r = unsafe {
++        sc::syscall6(nr::MMAP, addr as usize, len, prot as usize, flags as usize, fd as usize, off as usize)
++    };
++    // 32-bit: mmap2 takes the offset in 4096-byte units on i386 and arm,
++    // whatever the page size, which is what reaches past 4 GiB.
++    #[cfg(target_pointer_width = "32")]
++    let r = if off < 0 || off & 0xfff != 0 || (off >> 12) > u32::MAX as i64 {
++        Err(io::Error::from_raw_os_error(EINVAL))
++    } else {
++        unsafe {
++            sc::syscall6(
++                nr::MMAP2,
++                addr as usize,
++                len,
++                prot as usize,
++                flags as usize,
++                fd as usize,
++                (off >> 12) as usize,
++            )
++        }
++    };
++    ptr(r)
++}
++
++pub(crate) unsafe fn mmap(
++    addr: *mut c_void,
++    len: size_t,
++    prot: c_int,
++    flags: c_int,
++    fd: c_int,
++    off: off_t,
++) -> *mut c_void {
++    unsafe { mmap64(addr, len, prot, flags, fd, off as off64_t) }
++}
++
++pub(crate) unsafe fn munmap(addr: *mut c_void, len: size_t) -> c_int {
++    int(unsafe { sc::syscall2(nr::MUNMAP, addr as usize, len) })
++}
++
++pub(crate) unsafe fn mremap(
++    addr: *mut c_void,
++    old_len: size_t,
++    new_len: size_t,
++    flags: c_int,
++) -> *mut c_void {
++    ptr(unsafe { sc::syscall4(nr::MREMAP, addr as usize, old_len, new_len, flags as usize) })
++}
++
++pub(crate) unsafe fn msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int {
++    int(unsafe { sc::syscall3(nr::MSYNC, addr as usize, len, flags as usize) })
++}
++
++pub(crate) unsafe fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int {
++    int(unsafe { sc::syscall3(nr::MPROTECT, addr as usize, len, prot as usize) })
++}
++
++pub(crate) unsafe fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int {
++    int(unsafe { sc::syscall3(nr::MADVISE, addr as usize, len, advice as usize) })
++}
++
++pub(crate) unsafe fn mlock(addr: *const c_void, len: size_t) -> c_int {
++    int(unsafe { sc::syscall2(nr::MLOCK, addr as usize, len) })
++}
++
++pub(crate) unsafe fn munlock(addr: *const c_void, len: size_t) -> c_int {
++    int(unsafe { sc::syscall2(nr::MUNLOCK, addr as usize, len) })
++}
++
++/// Only the argument-less commands memmap2 uses (`F_GET_SEALS`).
++pub(crate) unsafe fn fcntl(fd: c_int, cmd: c_int) -> c_int {
++    int(unsafe { sc::syscall2(nr::FCNTL, fd as usize, cmd as usize) })
++}
++
++pub(crate) unsafe fn ioctl<T>(fd: c_int, request: c_ulong, arg: *mut T) -> c_int {
++    int(unsafe { sc::syscall3(nr::IOCTL, fd as usize, request as usize, arg as usize) })
++}
++
++/// Only `_SC_PAGESIZE`: `AT_PAGESZ` from the auxiliary vector, 4096 if unreadable.
++pub(crate) unsafe fn sysconf(name: c_int) -> core::ffi::c_long {
++    if name != _SC_PAGESIZE {
++        return -1;
++    }
++    const AT_PAGESZ: usize = 6;
++    const W: usize = core::mem::size_of::<usize>();
++    if let Ok(auxv) = std::fs::read("/proc/self/auxv") {
++        for pair in auxv.chunks_exact(2 * W) {
++            let key = usize::from_ne_bytes(pair[..W].try_into().unwrap());
++            if key == AT_PAGESZ {
++                return usize::from_ne_bytes(pair[W..].try_into().unwrap()) as core::ffi::c_long;
++            }
++        }
++    }
++    4096
++}
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -56,32 +56,36 @@
+ 
+ #![allow(clippy::len_without_is_empty, clippy::missing_safety_doc)]
+ 
+-#[cfg_attr(unix, path = "unix.rs")]
++#[cfg(target_os = "fullrust")]
++#[path = "fullrust_libc.rs"]
++mod libc;
++
++#[cfg_attr(any(unix, target_os = "fullrust"), path = "unix.rs")]
+ #[cfg_attr(windows, path = "windows.rs")]
+-#[cfg_attr(not(any(unix, windows)), path = "stub.rs")]
++#[cfg_attr(not(any(any(unix, target_os = "fullrust"), windows)), path = "stub.rs")]
+ mod os;
+ use crate::os::{file_len, MmapInner};
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "fullrust"))]
+ mod advice;
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "fullrust"))]
+ pub use crate::advice::{Advice, UncheckedAdvice};
+ 
+ use std::fmt;
+-#[cfg(not(any(unix, windows)))]
++#[cfg(not(any(any(unix, target_os = "fullrust"), windows)))]
+ use std::fs::File;
+ use std::io::{Error, ErrorKind};
+ use std::ops::{Deref, DerefMut};
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "fullrust"))]
+ use std::os::unix::io::{AsRawFd, RawFd};
+ #[cfg(windows)]
+ use std::os::windows::io::{AsRawHandle, RawHandle};
+ use std::slice;
+ 
+-#[cfg(not(any(unix, windows)))]
++#[cfg(not(any(any(unix, target_os = "fullrust"), windows)))]
+ pub struct MmapRawDescriptor<'a>(&'a File);
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "fullrust"))]
+ pub struct MmapRawDescriptor(RawFd);
+ 
+ #[cfg(windows)]
+@@ -91,21 +95,21 @@
+     fn as_raw_desc(&self) -> MmapRawDescriptor;
+ }
+ 
+-#[cfg(not(any(unix, windows)))]
++#[cfg(not(any(any(unix, target_os = "fullrust"), windows)))]
+ impl MmapAsRawDesc for &File {
+     fn as_raw_desc(&self) -> MmapRawDescriptor {
+         MmapRawDescriptor(self)
+     }
+ }
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "fullrust"))]
+ impl MmapAsRawDesc for RawFd {
+     fn as_raw_desc(&self) -> MmapRawDescriptor {
+         MmapRawDescriptor(*self)
+     }
+ }
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "fullrust"))]
+ impl<T> MmapAsRawDesc for &T
+ where
+     T: AsRawFd,
+@@ -989,7 +993,7 @@
+     /// Only supported on Unix.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn advise(&self, advice: Advice) -> std::io::Result<()> {
+         // SAFETY: The `Advice` enum only allows safe advice values.
+         unsafe {
+@@ -1008,7 +1012,7 @@
+     /// This function can modify the memory map in ways that do not fit in Rust's safe memory access model.
+     /// Care must be taken not to break the soundness rules of the Rust compiler.
+     /// Refer to the operating system documentation to see what each of the [`UncheckedAdvice`] variant does.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub unsafe fn unchecked_advise(&self, advice: UncheckedAdvice) -> std::io::Result<()> {
+         // SAFETY: safety requirements forwarded to caller.
+         unsafe {
+@@ -1024,7 +1028,7 @@
+     /// The offset and length must be in the bounds of the memory map.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> std::io::Result<()> {
+         // SAFETY: The `Advice` enum only allows safe advice values.
+         unsafe { self.inner.advise(advice as libc::c_int, offset, len) }
+@@ -1042,7 +1046,7 @@
+     /// This function can modify the memory map in ways that do not fit in Rust's safe memory access model.
+     /// Care must be taken not to break the soundness rules of the Rust compiler.
+     /// Refer to the operating system documentation to see what each of the [`UncheckedAdvice`] variant does.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub unsafe fn unchecked_advise_range(
+         &self,
+         advice: UncheckedAdvice,
+@@ -1056,7 +1060,7 @@
+     /// Lock the whole memory map into RAM. Only supported on Unix.
+     ///
+     /// See [mlock()](https://man7.org/linux/man-pages/man2/mlock.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn lock(&self) -> std::io::Result<()> {
+         self.inner.lock()
+     }
+@@ -1064,7 +1068,7 @@
+     /// Unlock the whole memory map. Only supported on Unix.
+     ///
+     /// See [munlock()](https://man7.org/linux/man-pages/man2/munlock.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn unlock(&self) -> std::io::Result<()> {
+         self.inner.unlock()
+     }
+@@ -1086,7 +1090,7 @@
+     /// file.
+     ///
+     /// [`mremap(2)`]: https://man7.org/linux/man-pages/man2/mremap.2.html
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     pub unsafe fn remap(&mut self, new_len: usize, options: RemapOptions) -> std::io::Result<()> {
+         self.inner.remap(new_len, options)
+     }
+@@ -1253,7 +1257,7 @@
+     /// Only supported on Unix.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn advise(&self, advice: Advice) -> std::io::Result<()> {
+         // SAFETY: The `Advice` enum only allows safe advice values.
+         unsafe {
+@@ -1272,7 +1276,7 @@
+     /// This function can modify the memory map in ways that do not fit in Rust's safe memory access model.
+     /// Care must be taken not to break the soundness rules of the Rust compiler.
+     /// Refer to the operating system documentation to see what each of the [`UncheckedAdvice`] variant does.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub unsafe fn unchecked_advise(&self, advice: UncheckedAdvice) -> std::io::Result<()> {
+         // SAFETY: safety requirements forwarded to caller.
+         unsafe {
+@@ -1288,7 +1292,7 @@
+     /// Only supported on Unix.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> std::io::Result<()> {
+         // SAFETY: The `Advice` enum only allows safe advice values.
+         unsafe { self.inner.advise(advice as libc::c_int, offset, len) }
+@@ -1306,7 +1310,7 @@
+     /// This function can modify the memory map in ways that do not fit in Rust's safe memory access model.
+     /// Care must be taken not to break the soundness rules of the Rust compiler.
+     /// Refer to the operating system documentation to see what each of the [`UncheckedAdvice`] variant does.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub unsafe fn unchecked_advise_range(
+         &self,
+         advice: UncheckedAdvice,
+@@ -1320,7 +1324,7 @@
+     /// Lock the whole memory map into RAM. Only supported on Unix.
+     ///
+     /// See [mlock()](https://man7.org/linux/man-pages/man2/mlock.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn lock(&self) -> std::io::Result<()> {
+         self.inner.lock()
+     }
+@@ -1328,7 +1332,7 @@
+     /// Unlock the whole memory map. Only supported on Unix.
+     ///
+     /// See [munlock()](https://man7.org/linux/man-pages/man2/munlock.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn unlock(&self) -> std::io::Result<()> {
+         self.inner.unlock()
+     }
+@@ -1350,7 +1354,7 @@
+     /// file.
+     ///
+     /// [`mremap(2)`]: https://man7.org/linux/man-pages/man2/mremap.2.html
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     pub unsafe fn remap(&mut self, new_len: usize, options: RemapOptions) -> std::io::Result<()> {
+         self.inner.remap(new_len, options)
+     }
+@@ -1594,7 +1598,7 @@
+     /// Only supported on Unix.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn advise(&self, advice: Advice) -> std::io::Result<()> {
+         // SAFETY: The `Advice` enum only allows safe advice values.
+         unsafe {
+@@ -1608,7 +1612,7 @@
+     /// Used with the [unchecked flags][UncheckedAdvice]. Only supported on Unix.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub unsafe fn unchecked_advise(&self, advice: UncheckedAdvice) -> std::io::Result<()> {
+         // SAFETY: Safety requirements pushed to caller.
+         unsafe {
+@@ -1624,7 +1628,7 @@
+     /// The offset and length must be in the bounds of the memory map.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> std::io::Result<()> {
+         // SAFETY: The `Advice` enum only allows safe advice values.
+         unsafe { self.inner.advise(advice as libc::c_int, offset, len) }
+@@ -1637,7 +1641,7 @@
+     /// The offset and length must be in the bounds of the memory map.
+     ///
+     /// See [madvise()](https://man7.org/linux/man-pages/man2/madvise.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub unsafe fn unchecked_advise_range(
+         &self,
+         advice: UncheckedAdvice,
+@@ -1651,7 +1655,7 @@
+     /// Lock the whole memory map into RAM. Only supported on Unix.
+     ///
+     /// See [mlock()](https://man7.org/linux/man-pages/man2/mlock.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn lock(&self) -> std::io::Result<()> {
+         self.inner.lock()
+     }
+@@ -1659,7 +1663,7 @@
+     /// Unlock the whole memory map. Only supported on Unix.
+     ///
+     /// See [munlock()](https://man7.org/linux/man-pages/man2/munlock.2.html) map page.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "fullrust"))]
+     pub fn unlock(&self) -> std::io::Result<()> {
+         self.inner.unlock()
+     }
+@@ -1681,7 +1685,7 @@
+     /// file.
+     ///
+     /// [`mremap(2)`]: https://man7.org/linux/man-pages/man2/mremap.2.html
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     pub unsafe fn remap(&mut self, new_len: usize, options: RemapOptions) -> std::io::Result<()> {
+         self.inner.remap(new_len, options)
+     }
+@@ -1731,12 +1735,12 @@
+ 
+ /// Options for [`Mmap::remap`] and [`MmapMut::remap`].
+ #[derive(Copy, Clone, Default, Debug)]
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+ pub struct RemapOptions {
+     may_move: bool,
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+ impl RemapOptions {
+     /// Creates a mew set of options for resizing a memory map.
+     pub fn new() -> Self {
+diff -ruN a/src/unix.rs b/src/unix.rs
+--- a/src/unix.rs
++++ b/src/unix.rs
+@@ -1,3 +1,5 @@
++#[cfg(target_os = "fullrust")]
++use crate::libc;
+ use std::fs::File;
+ use std::io;
+ use std::mem::ManuallyDrop;
+@@ -5,45 +7,45 @@
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ #[cfg(any(
+-    all(target_os = "linux", not(target_arch = "mips")),
++    all(any(target_os = "linux", target_os = "fullrust"), not(target_arch = "mips")),
+     target_os = "freebsd",
+     target_os = "android"
+ ))]
+ const MAP_STACK: libc::c_int = libc::MAP_STACK;
+ 
+ #[cfg(not(any(
+-    all(target_os = "linux", not(target_arch = "mips")),
++    all(any(target_os = "linux", target_os = "fullrust"), not(target_arch = "mips")),
+     target_os = "freebsd",
+     target_os = "android"
+ )))]
+ const MAP_STACK: libc::c_int = 0;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android"))]
+ const MAP_POPULATE: libc::c_int = libc::MAP_POPULATE;
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "android")))]
++#[cfg(not(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android")))]
+ const MAP_POPULATE: libc::c_int = 0;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android"))]
+ const MAP_HUGETLB: libc::c_int = libc::MAP_HUGETLB;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+ const MAP_HUGE_MASK: libc::c_int = libc::MAP_HUGE_MASK;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android"))]
+ const MAP_HUGE_SHIFT: libc::c_int = libc::MAP_HUGE_SHIFT;
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "android")))]
++#[cfg(not(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android")))]
+ const MAP_HUGETLB: libc::c_int = 0;
+ 
+-#[cfg(not(target_os = "linux"))]
++#[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
+ const MAP_HUGE_MASK: libc::c_int = 0;
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "android")))]
++#[cfg(not(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android")))]
+ const MAP_HUGE_SHIFT: libc::c_int = 0;
+ 
+ #[cfg(any(
+-    target_os = "linux",
++    any(target_os = "linux", target_os = "fullrust"),
+     target_os = "android",
+     target_vendor = "apple",
+     target_os = "netbsd",
+@@ -53,7 +55,7 @@
+ const MAP_NORESERVE: libc::c_int = libc::MAP_NORESERVE;
+ 
+ #[cfg(not(any(
+-    target_os = "linux",
++    any(target_os = "linux", target_os = "fullrust"),
+     target_os = "android",
+     target_vendor = "apple",
+     target_os = "netbsd",
+@@ -65,7 +67,7 @@
+ #[cfg(any(
+     target_os = "android",
+     all(
+-        target_os = "linux",
++        any(target_os = "linux", target_os = "fullrust"),
+         not(any(target_env = "musl", target_env = "ohos"))
+     )
+ ))]
+@@ -74,7 +76,7 @@
+ #[cfg(not(any(
+     target_os = "android",
+     all(
+-        target_os = "linux",
++        any(target_os = "linux", target_os = "fullrust"),
+         not(any(target_env = "musl", target_env = "ohos"))
+     )
+ )))]
+@@ -115,7 +117,7 @@
+         };
+ 
+         if ptr == libc::MAP_FAILED {
+-            Err(io::Error::last_os_error())
++            Err(last_os_error())
+         } else {
+             // SAFETY: The ptr and len have been checked,
+             // and the offset has been calculated as required.
+@@ -386,7 +388,7 @@
+         if result == 0 {
+             Ok(())
+         } else {
+-            Err(io::Error::last_os_error())
++            Err(last_os_error())
+         }
+     }
+ 
+@@ -403,7 +405,7 @@
+         if result == 0 {
+             Ok(())
+         } else {
+-            Err(io::Error::last_os_error())
++            Err(last_os_error())
+         }
+     }
+ 
+@@ -418,7 +420,7 @@
+         if unsafe { libc::mprotect(ptr, len, prot) } == 0 {
+             Ok(())
+         } else {
+-            Err(io::Error::last_os_error())
++            Err(last_os_error())
+         }
+     }
+ 
+@@ -474,13 +476,13 @@
+ 
+         // SAFETY: ptr and len are valid. The burden of giving a safe `advice` value is on the caller.
+         if unsafe { libc::madvise(ptr, len, advice) } != 0 {
+-            Err(io::Error::last_os_error())
++            Err(last_os_error())
+         } else {
+             Ok(())
+         }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+     pub fn remap(&mut self, new_len: usize, options: crate::RemapOptions) -> io::Result<()> {
+         let (old_ptr, old_len, offset) = self.as_mmap_params();
+         let (map_len, offset) = Self::adjust_mmap_params(new_len, offset)?;
+@@ -489,7 +491,7 @@
+         let new_ptr = unsafe { libc::mremap(old_ptr, old_len, map_len, options.into_flags()) };
+ 
+         if new_ptr == libc::MAP_FAILED {
+-            Err(io::Error::last_os_error())
++            Err(last_os_error())
+         } else {
+             // SAFETY: The pointer and length passed to `from_raw_parts` have just been obtained from a real map, so they must be valid.
+             let new_map = unsafe { Self::from_raw_parts(new_ptr, new_len, offset) };
+@@ -504,7 +506,7 @@
+     pub fn lock(&self) -> io::Result<()> {
+         unsafe {
+             if libc::mlock(self.ptr, self.len) != 0 {
+-                Err(io::Error::last_os_error())
++                Err(last_os_error())
+             } else {
+                 Ok(())
+             }
+@@ -514,14 +516,14 @@
+     pub fn unlock(&self) -> io::Result<()> {
+         unsafe {
+             if libc::munlock(self.ptr, self.len) != 0 {
+-                Err(io::Error::last_os_error())
++                Err(last_os_error())
+             } else {
+                 Ok(())
+             }
+         }
+     }
+ 
+-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
++    #[cfg(not(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android", target_os = "freebsd")))]
+     #[allow(clippy::unnecessary_wraps)]
+     pub fn check_safe_to_map(
+         _fd: RawFd,
+@@ -532,7 +534,7 @@
+     }
+ 
+     /// Check if a requisted region of a file is safe to map.
+-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++    #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android", target_os = "freebsd"))]
+     pub fn check_safe_to_map(
+         fd: RawFd,
+         offset: u64,
+@@ -569,7 +571,7 @@
+     ///
+     /// This only checks the file, not the whole map request.
+     /// A request to map more than the file contents must still be rejected.
+-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++    #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android", target_os = "freebsd"))]
+     fn check_fd_safe_to_map(fd: RawFd) -> Result<(), crate::MapIfSafeError> {
+         // Check for properly sealed memfd on Linux, Android and FreeBSD.
+         if let Some(seals) = Self::get_memfd_seals(fd) {
+@@ -584,7 +586,7 @@
+         )));
+ 
+         // Also check for fs-verity on Linux and Android.
+-        #[cfg(any(target_os = "linux", target_os = "android"))]
++        #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android"))]
+         if Self::has_fs_verity(fd) {
+             Ok(())
+         } else {
+@@ -596,7 +598,7 @@
+     }
+ 
+     /// Get the seals of a memfd.
+-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++    #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android", target_os = "freebsd"))]
+     fn get_memfd_seals(fd: RawFd) -> Option<libc::c_int> {
+         // SAFETY: F_GET_SEALS has no side effects, and just returns an error on invalid FDs.
+         let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+@@ -608,7 +610,7 @@
+     }
+ 
+     /// Check if the seals of a memfd to see if the FD is immutable (and safe to map).
+-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++    #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android", target_os = "freebsd"))]
+     fn check_memfd_seals(seals: libc::c_int) -> Result<(), crate::MapIfSafeError> {
+         let required = libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE;
+         let overlap = seals & required;
+@@ -627,7 +629,7 @@
+         }
+     }
+ 
+-    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[cfg(any(any(target_os = "linux", target_os = "fullrust"), target_os = "android"))]
+     /// Check if a file has vs-verity enabled.
+     fn has_fs_verity(fd: RawFd) -> bool {
+         #[repr(C)]
+@@ -640,7 +642,7 @@
+         let mut digest = std::mem::MaybeUninit::<FsVerityDigest>::zeroed();
+         #[allow(clippy::cast_possible_wrap)]
+         let ret = unsafe { libc::ioctl(fd, FS_IOC_MEASURE_VERITY as _, digest.as_mut_ptr()) };
+-        ret == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EOVERFLOW)
++        ret == 0 || last_os_error().raw_os_error() == Some(libc::EOVERFLOW)
+     }
+ }
+ 
+@@ -681,3 +683,11 @@
+         Ok(file.metadata()?.len())
+     }
+ }
++
++/// There is no C `errno` on fullrust: the shim records the failing call's error.
++#[cfg(target_os = "fullrust")]
++use crate::libc::last_os_error;
++#[cfg(not(target_os = "fullrust"))]
++fn last_os_error() -> io::Error {
++    io::Error::last_os_error()
++}

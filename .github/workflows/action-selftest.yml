@@ -81,7 +81,7 @@ jobs:
 
   # The vendored ecosystem forks + std::os::unix, end to end through the action:
   # tokio multi-thread TCP echo (mio + socket2 0.6), rustix mmap/getpid,
-  # socket2 and std peer_cred. Resolves fresh (toolchain/test-ecosystem has no
+  # memmap2, socket2 and std peer_cred. Resolves fresh (toolchain/test-ecosystem has no
   # committed lockfile) so a stale fork shows up here.
   ecosystem:
     name: ecosystem forks (${{ matrix.image }})
@@ -109,7 +109,7 @@ jobs:
           set -euxo pipefail
           # [patch] silently falls back to crates.io when versions diverge; the
           # lockfile records a path source (no "source =") for patched crates.
-          for c in tokio mio socket2 rustix; do
+          for c in tokio mio socket2 rustix memmap2; do
             awk -v c="$c" '$0=="name = \""c"\"" {f=1; next} f && /^source/ {print "::error::"c" came from crates.io, not the fullrust fork"; bad=1} f && /^$/ {f=0} END {exit bad}' Cargo.lock
           done
 

@@ -7,5 +7,6 @@ edition = "2021"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "process", "signal"] }
 rustix = { version = "1", features = ["mm", "process"] }
 socket2 = { version = "0.6", features = ["all"] }
+memmap2 = "0.9"
 
 [workspace]

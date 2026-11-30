@@ -37,6 +37,7 @@ a `[patch.crates-io]`.
 | `tokio` 1.53.1 | `crates/tokio` | `fullrust-cfg.py` cfg broadening + a private 449-line `libc`/signal-registration shim; `features = ["full"]` |
 | `socket2` 0.6.5 | `crates/socket2-0.6` | upstream's own `sys/unix.rs` Linux paths on a private 604-line `libc` shim, plus `Socket::peer_cred` |
 | `socket2` 0.5.10 | `crates/socket2` | same design as 0.6 (the shim file is byte-identical) |
+| `memmap2` 0.9.12 | `crates/memmap2` | `fullrust-cfg.py` cfg broadening → memmap2's own unix backend, plus a private 220-line raw-syscall `libc` shim |
 
 ### getrandom (0.2 and 0.4)
 
@@ -142,6 +143,22 @@ libc types.
 There is also one **fullrust-only extension**: `Socket::peer_cred() -> UCred`
 (`SO_PEERCRED`). Upstream socket2 has no equivalent.
 
+### memmap2 0.9.12
+
+memmap2 gates its backend on `cfg(unix)` and sends every other non-Windows OS
+to `stub.rs`, where each map fails with "unsupported". The fork runs
+`patches/fullrust-cfg.py` over `src/`, so fullrust compiles memmap2's own
+Linux code. The libc items that code uses (`mmap`, `msync`, `mprotect`,
+`madvise`, `mremap`, `mlock`, `fcntl(F_GET_SEALS)`, the fs-verity `ioctl`,
+`sysconf(_SC_PAGESIZE)` and the `PROT_`/`MAP_`/`MADV_` constants) come from a
+private shim (`src/fullrust_libc.rs`). The shim keeps libc's `-1`/`MAP_FAILED`
+convention and stores the error in a thread-local, because there is no C
+`errno`; the 9 `io::Error::last_os_error()` sites in `unix.rs` call a local
+`last_os_error()` that reads it. On 32-bit targets `mmap` is `mmap2`, so file
+offsets past 4 GiB work. The page size is `AT_PAGESZ` from `/proc/self/auxv`,
+or 4096 when that can't be read. The whole Linux API builds; see
+[Verified](#verified) for what has been run. Diff: 366 changed lines, of which 220 are the shim.
+
 ### Architectures
 
 Every fork works on all four fullrust targets (`x86_64`/`i686`/`aarch64`
@@ -203,7 +220,7 @@ If cargo ignores a patch because the lockfile pins another version, run
 - The bundle helps only crates that go *through* these gateways. Crates that
   gate their **own** OS code on `cfg(unix)` stay unsupported until they get
   their own cfg broadening. This happens even when they depend on rustix.
-  Examples: `tempfile` (`tempfile()`/`NamedTempFile`), `memmap2`,
+  Examples: `tempfile` (`tempfile()`/`NamedTempFile`),
   `polling`/`async-io`, `io-lifetimes`/`cap-std`, `procfs`.
 - `parking_lot` builds, but on fullrust it uses a spinning thread parker.
 - Crates you own don't belong here. Fix them at the source. For example,
@@ -240,6 +257,12 @@ Each fork is exercised by a static, libc-free probe (no `PT_INTERP`, no
   identical to the same probe on `x86_64-unknown-linux-gnu` with pristine
   socket2. (1.88, 1.98): the `std::os::unix::net` ⇄ `Socket` conversions both
   ways and `SockAddr::as_unix`.
+- **memmap2** (1.91, 1.100; x86_64, i686, aarch64, armv7): file maps
+  (whole, unaligned offset, `map_copy`, a 5 GiB offset into a sparse file),
+  shared writes with `flush`/`flush_async_range`, anonymous `stack`/`populate`
+  maps, `advise`/`advise_range`, `lock`/`unlock`, `make_read_only` ⇄
+  `make_mut`, `remap`, `map_if_safe`, and kernel errnos (`ENODEV`, `EBADF`)
+  surfacing as `raw_os_error()`.
 - CI (`toolchain/test-ecosystem`, through the action on the 1.91 and 1.100
-  images): tokio TCP echo, process, signal and Unix sockets, rustix, socket2
-  and std `peer_cred`.
+  images): tokio TCP echo, process, signal and Unix sockets, rustix, memmap2,
+  socket2 and std `peer_cred`.

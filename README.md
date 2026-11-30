@@ -101,7 +101,7 @@ jobs:
 | `target` | *(image default: `x86_64-unknown-linux-fullrust`)* | the target triple — see [Targets](#targets) |
 | `working-directory` | `.` | the crate to build |
 | `image` | `ghcr.io/karpeleslab/fullrust:latest` | pin a Rust version (see [Versions](#versions)) |
-| `no-ecosystem` | `false` | skip the ecosystem `[patch.crates-io]` injection (getrandom, rustix, mio, tokio, socket2) |
+| `no-ecosystem` | `false` | skip the ecosystem `[patch.crates-io]` injection (getrandom, rustix, mio, tokio, socket2, memmap2) |
 
 ---
 
@@ -234,7 +234,8 @@ rewritten on raw syscalls:
   build libc-free too: `getrandom` 0.2/0.4 (and thus `rand`, `uuid`), `rustix`
   1.x, `mio` (incl. Unix-domain sockets), `tokio` (`features = ["full"]`:
   `net` incl. `net::unix`, `process`, `signal`, `fs`, …), and `socket2` 0.5/0.6
-  (the full Linux API, plus `Socket::peer_cred`). Opt out with `no-ecosystem: true`. See the
+  (the full Linux API, plus `Socket::peer_cred`), and `memmap2` 0.9 (file and
+  anonymous maps, `remap`, `advise`, …). Opt out with `no-ecosystem: true`. See the
   [ecosystem README](toolchain/fullrust-ecosystem/README.md).
 
 ### Raw syscalls and `exec`
@@ -277,7 +278,7 @@ let err = Command::new("/bin/sh").arg0("sh").args(["-c", "echo hi"]).exec();
   broadening (`any(unix, target_os = "fullrust")`). The ecosystem `[patch]`
   does this for the gateways above. Crates that gate their **own** OS code on
   `cfg(unix)` stay unsupported until they get the same fix, even when they use
-  rustix: e.g. `tempfile`'s `tempfile()`/`NamedTempFile`, `memmap2`,
+  rustix: e.g. `tempfile`'s `tempfile()`/`NamedTempFile`,
   `polling`/`async-io`, `cap-std`, `procfs`. Most pure-Rust crates need
   nothing.
 - **Ecosystem gaps:** crates that use `signal-hook`/`signal-hook-registry`

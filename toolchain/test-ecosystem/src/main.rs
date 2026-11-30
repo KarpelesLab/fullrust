@@ -1,5 +1,5 @@
 // Ecosystem smoke test: the vendored forks (tokio net/process/signal/net::unix,
-// mio, rustix, socket2) and std::os::unix, resolved fresh from crates.io through
+// mio, rustix, socket2, memmap2) and std::os::unix, resolved fresh from crates.io through
 // the image's [patch]. Built by .github/workflows/action-selftest.yml via the
 // composite action.
 #![feature(peer_credentials_unix_socket)]
@@ -113,6 +113,34 @@ async fn main() {
     }
     assert_eq!(rustix::process::getpid().as_raw_nonzero().get(), me);
 
+    // memmap2: file map (unaligned offset), shared write + flush, anon map +
+    // mprotect + mremap, and a kernel errno coming back through the shim.
+    {
+        use memmap2::{Mmap, MmapMut, MmapOptions, RemapOptions};
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("eco-mm-{me}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f");
+        let data: Vec<u8> = (0..3 * 4096 + 9).map(|i| (i % 251) as u8).collect();
+        std::fs::File::create(&path).unwrap().write_all(&data).unwrap();
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let m = unsafe { Mmap::map(&f) }.unwrap();
+        assert_eq!(&m[..], &data[..]);
+        let m2 = unsafe { MmapOptions::new().offset(4097).len(100).map(&f) }.unwrap();
+        assert_eq!(&m2[..], &data[4097..4197]);
+        let mut w = unsafe { MmapMut::map_mut(&f) }.unwrap();
+        w[1] = 0xAB;
+        w.flush().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[1], 0xAB);
+        let mut a = MmapMut::map_anon(4096).unwrap().make_read_only().unwrap().make_mut().unwrap();
+        a[7] = 7;
+        unsafe { a.remap(1 << 20, RemapOptions::new().may_move(true)) }.unwrap();
+        assert_eq!(a[7], 7);
+        let e = unsafe { Mmap::map(&std::fs::File::open(&dir).unwrap()) }.unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(19), "{e:?}"); // ENODEV
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // socket2 peer_cred + std::os::unix peer_cred, socket2 <-> std Unix conversions.
     let (a, _b) = socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     let cred = a.peer_cred().unwrap();
@@ -124,6 +152,6 @@ async fn main() {
 
     println!(
         "ecosystem ok: tokio 8x TCP echo, process (exit 3, cat pipe, kill), signal (SIGUSR1, ctrl_c), \
-         unix (path+abstract stream, dgram, peer_cred), rustix mmap, socket2+std peer_cred pid={me}"
+         unix (path+abstract stream, dgram, peer_cred), rustix mmap, memmap2, socket2+std peer_cred pid={me}"
     );
 }

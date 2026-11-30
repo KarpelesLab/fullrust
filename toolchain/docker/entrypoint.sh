@@ -2,7 +2,7 @@
 # Thin convenience wrapper for the fullrust toolchain image.
 #
 # rustc, the target, the ecosystem [patch.crates-io] (getrandom, rustix, socket2,
-# mio, tokio forks — see toolchain/fullrust-ecosystem), and
+# mio, tokio, memmap2 forks — see toolchain/fullrust-ecosystem), and
 # RUSTC_BOOTSTRAP are all baked into the image env + CARGO_HOME config, so a
 # plain `cargo build` is already a fullrust build (the same build a GitHub
 # `container:` job gets). This wrapper only chooses cargo-vs-verbatim and honors
