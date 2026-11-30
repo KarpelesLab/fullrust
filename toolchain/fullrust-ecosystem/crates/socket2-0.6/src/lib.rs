@@ -173,7 +173,7 @@ macro_rules! man_links {
 }
 
 // fullrust: libc-free target; socket2's Linux code runs on this private
-// raw-syscall stand-in for the `libc` crate (Linux x86-64 layouts/values).
+// raw-syscall stand-in for the `libc` crate (Linux layouts/values per arch).
 #[cfg(target_os = "fullrust")]
 #[path = "sys/fullrust_libc.rs"]
 mod libc;

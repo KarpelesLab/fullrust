@@ -1,12 +1,17 @@
 //! A private, minimal stand-in for the `libc` crate (and for the few
 //! `signal-hook-registry` items tokio uses) on the `fullrust` target.
 //!
-//! `fullrust` (`x86_64-unknown-linux-fullrust`) is the Linux kernel ABI with no
-//! C library, so tokio's ordinary Linux code paths (`process` with its pidfd
+//! `fullrust` (`{x86_64,i686,aarch64}-unknown-linux-fullrust`,
+//! `armv7-unknown-linux-fullrusteabihf`) is the Linux kernel ABI with no C
+//! library, so tokio's ordinary Linux code paths (`process` with its pidfd
 //! and SIGCHLD reapers, `signal`, `net::unix` incl. `pipe` and `peer_cred`)
 //! are compiled unchanged and resolve their `libc::…` paths to this module
 //! instead. It supplies exactly the types, constants and functions those paths
-//! use, with Linux x86-64 layouts and values, implemented as raw `syscall`s.
+//! use, with the Linux layouts and values of each supported architecture (the
+//! constants are the same on all four; `stat`, the kernel `sigaction` and the
+//! `rt_sigreturn` trampoline are per-architecture). The functions are raw
+//! system calls through fullrust std's `std::os::fullrust::syscall`, whose `nr`
+//! table is the target architecture's own.
 //!
 //! Functions keep libc's convention (`-1` on failure) but, with no C `errno`,
 //! record the error in a thread-local read by [`last_os_error`]; tokio's call
@@ -15,9 +20,9 @@
 #![allow(dead_code, non_camel_case_types, non_upper_case_globals, non_snake_case)]
 #![allow(clippy::missing_safety_doc, unsafe_op_in_unsafe_fn)]
 
-use core::arch::asm;
 use std::cell::Cell;
 use std::io;
+use std::os::fullrust::syscall::{self as sc, nr};
 
 pub(crate) type c_int = core::ffi::c_int;
 pub(crate) type c_uint = core::ffi::c_uint;
@@ -31,7 +36,7 @@ pub(crate) type uid_t = u32;
 pub(crate) type gid_t = u32;
 
 // ---------------------------------------------------------------------------
-// Structs (Linux x86-64 layouts)
+// Structs (Linux layouts)
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
@@ -42,6 +47,8 @@ pub(crate) struct ucred {
     pub gid: gid_t,
 }
 
+/// x86-64 `struct stat` (`fstat`).
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct stat {
@@ -65,13 +72,76 @@ pub(crate) struct stat {
     __unused: [i64; 3],
 }
 
+/// The generic (asm-generic/stat.h) `struct stat` aarch64 uses (`fstat`).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct stat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: u64,
+    __pad1: u64,
+    pub st_size: i64,
+    pub st_blksize: i32,
+    __pad2: i32,
+    pub st_blocks: i64,
+    pub st_atime: i64,
+    pub st_atime_nsec: i64,
+    pub st_mtime: i64,
+    pub st_mtime_nsec: i64,
+    pub st_ctime: i64,
+    pub st_ctime_nsec: i64,
+    __unused: [u32; 2],
+}
+
+/// The kernel's `struct stat64` on i386 and ARM (`fstat64`; 32-bit `fstat`'s
+/// struct can't hold 64-bit inode numbers and sizes). The declaration is the
+/// same on both; `u64` is 4-aligned on i386 (96 bytes) and 8-aligned on ARM
+/// EABI (104 bytes), which `repr(C)` reproduces.
+#[cfg(any(target_arch = "x86", target_arch = "arm"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct stat {
+    pub st_dev: u64,
+    __pad0: [u8; 4],
+    __st_ino: u32,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: u64,
+    __pad3: [u8; 4],
+    pub st_size: i64,
+    pub st_blksize: u32,
+    pub st_blocks: u64,
+    pub st_atime: u32,
+    pub st_atime_nsec: u32,
+    pub st_mtime: u32,
+    pub st_mtime_nsec: u32,
+    pub st_ctime: u32,
+    pub st_ctime_nsec: u32,
+    pub st_ino: u64,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<ucred>() == 12);
+    #[cfg(target_arch = "x86_64")]
     assert!(core::mem::size_of::<stat>() == 144);
+    #[cfg(target_arch = "aarch64")]
+    assert!(core::mem::size_of::<stat>() == 128);
+    #[cfg(target_arch = "x86")]
+    assert!(core::mem::size_of::<stat>() == 96);
+    #[cfg(target_arch = "arm")]
+    assert!(core::mem::size_of::<stat>() == 104);
+    assert!(core::mem::offset_of!(stat, st_mode) == 16 || cfg!(target_arch = "x86_64"));
 };
 
 // ---------------------------------------------------------------------------
-// Constants (Linux x86-64 values)
+// Constants (Linux values; identical on x86_64, x86, arm and aarch64)
 // ---------------------------------------------------------------------------
 
 pub(crate) const ENOSYS: c_int = 38;
@@ -90,7 +160,7 @@ pub(crate) const S_IFIFO: mode_t = 0o010000;
 pub(crate) const SOL_SOCKET: c_int = 1;
 pub(crate) const SO_PEERCRED: c_int = 17;
 
-pub(crate) const SYS_pidfd_open: c_long = 434;
+pub(crate) const SYS_pidfd_open: c_long = nr::PIDFD_OPEN as c_long;
 pub(crate) const PIDFD_NONBLOCK: c_uint = O_NONBLOCK as c_uint;
 
 pub(crate) const SIGHUP: c_int = 1;
@@ -111,7 +181,7 @@ pub(crate) const SIGWINCH: c_int = 28;
 pub(crate) const SIGIO: c_int = 29;
 pub(crate) const SIGPOLL: c_int = SIGIO;
 
-/// glibc's `SIGRTMAX()` (the kernel's `_NSIG` is 64 on x86-64).
+/// glibc's `SIGRTMAX()` (the kernel's `_NSIG` is 64 on all four architectures).
 pub(crate) fn SIGRTMAX() -> c_int {
     64
 }
@@ -141,44 +211,39 @@ fn ret(r: isize) -> isize {
 }
 
 // ---------------------------------------------------------------------------
-// Raw syscalls (x86-64: nr in rax, args rdi rsi rdx r10 r8 r9; rcx/r11 clobbered)
+// Raw syscalls, through fullrust std (the target architecture's own numbers)
 // ---------------------------------------------------------------------------
 
-const NR_FSTAT: usize = 5;
-const NR_RT_SIGACTION: usize = 13;
-const NR_GETSOCKOPT: usize = 55;
-const NR_FCNTL: usize = 72;
-const NR_RT_SIGRETURN: usize = 15;
-
+/// Re-encode std's decoded result as the raw kernel return (`-errno`).
+#[inline]
+fn raw(r: io::Result<usize>) -> isize {
+    match r {
+        Ok(v) => v as isize,
+        Err(e) => -(e.raw_os_error().unwrap_or(5 /* EIO */) as isize),
+    }
+}
 #[inline]
 unsafe fn sys2(n: usize, a: usize, b: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b,
-        lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall2(n, a, b))
 }
 #[inline]
 unsafe fn sys3(n: usize, a: usize, b: usize, c: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b, in("rdx") c,
-        lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall3(n, a, b, c))
 }
 #[inline]
 unsafe fn sys4(n: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b, in("rdx") c,
-        in("r10") d, lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall4(n, a, b, c, d))
 }
 #[inline]
 unsafe fn sys5(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b, in("rdx") c,
-        in("r10") d, in("r8") e, lateout("rcx") _, lateout("r11") _,
-        options(nostack, preserves_flags));
-    r
+    raw(sc::syscall5(n, a, b, c, d, e))
 }
+
+/// `fstat` on 64-bit, `fstat64` on 32-bit (see [`stat`]).
+#[cfg(target_pointer_width = "64")]
+const NR_FSTAT: usize = nr::FSTAT;
+#[cfg(target_pointer_width = "32")]
+const NR_FSTAT: usize = nr::FSTAT64;
 
 // `int` arguments are sign-extended as the C ABI would; the kernel truncates.
 #[inline]
@@ -193,7 +258,7 @@ fn i(v: c_int) -> usize {
 /// `fcntl(fd, cmd, arg)`; the `F_GETFL` call sites pass a dummy `0` (libc's
 /// is variadic, Rust functions are not).
 pub(crate) unsafe fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int {
-    ret(sys3(NR_FCNTL, i(fd), i(cmd), i(arg))) as c_int
+    ret(sys3(nr::FCNTL, i(fd), i(cmd), i(arg))) as c_int
 }
 
 pub(crate) unsafe fn fstat(fd: c_int, buf: *mut stat) -> c_int {
@@ -207,7 +272,7 @@ pub(crate) unsafe fn getsockopt(
     value: *mut c_void,
     len: *mut socklen_t,
 ) -> c_int {
-    ret(sys5(NR_GETSOCKOPT, i(fd), i(level), i(name), value as usize, len as usize)) as c_int
+    ret(sys5(nr::GETSOCKOPT, i(fd), i(level), i(name), value as usize, len as usize)) as c_int
 }
 
 /// The one `syscall(2)` shape tokio uses: `syscall(SYS_pidfd_open, pid, flags)`.
@@ -246,21 +311,23 @@ pub(crate) mod signal_hook_registry {
     /// Registration handle (tokio ignores it).
     pub(crate) struct SigId;
 
-    const SA_SIGINFO: u64 = 0x4;
-    const SA_RESTORER: u64 = 0x0400_0000;
-    const SA_RESTART: u64 = 0x1000_0000;
+    const SA_SIGINFO: usize = 0x4;
+    const SA_RESTORER: usize = 0x0400_0000;
+    const SA_RESTART: usize = 0x1000_0000;
     const SIG_DFL: usize = 0;
     const SIG_IGN: usize = 1;
     const NSIG: usize = 65;
 
-    /// The kernel's `struct sigaction` for `rt_sigaction` on x86-64.
+    /// The kernel's `struct sigaction` for `rt_sigaction` (with
+    /// `sa_restorer`, `unsigned long` flags and the 64-bit `sigset_t`, which
+    /// is two 4-aligned words on 32-bit targets) on all four architectures.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct KSigaction {
         handler: usize,
-        flags: u64,
+        flags: usize,
         restorer: usize,
-        mask: u64,
+        mask: [u32; 2],
     }
 
     struct Node {
@@ -281,10 +348,28 @@ pub(crate) mod signal_hook_registry {
     static SLOTS: [Slot; NSIG] = [EMPTY; NSIG];
     static LOCK: Mutex<()> = Mutex::new(());
 
-    /// `rt_sigreturn` trampoline: x86-64 handlers need an `sa_restorer`.
+    /// `rt_sigreturn` trampoline for `sa_restorer` (x86-64 requires one; the
+    /// other architectures accept one, which avoids relying on a vDSO or
+    /// sigpage trampoline). Same as fullrust std's own.
+    #[cfg(target_arch = "x86_64")]
     #[unsafe(naked)]
     unsafe extern "C" fn restorer() -> ! {
-        core::arch::naked_asm!("mov eax, {nr}", "syscall", "ud2", nr = const NR_RT_SIGRETURN)
+        core::arch::naked_asm!("mov eax, {nr}", "syscall", "ud2", nr = const nr::RT_SIGRETURN)
+    }
+    #[cfg(target_arch = "x86")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn restorer() -> ! {
+        core::arch::naked_asm!("mov eax, {nr}", "int 0x80", "ud2", nr = const nr::RT_SIGRETURN)
+    }
+    #[cfg(target_arch = "arm")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn restorer() -> ! {
+        core::arch::naked_asm!("mov r7, #{nr}", "svc 0", "udf #0", nr = const nr::RT_SIGRETURN)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn restorer() -> ! {
+        core::arch::naked_asm!("mov x8, #{nr}", "svc 0", "udf #0", nr = const nr::RT_SIGRETURN)
     }
 
     extern "C" fn handler(sig: c_int, info: *mut c_void, ctx: *mut c_void) {
@@ -344,11 +429,11 @@ pub(crate) mod signal_hook_registry {
                 handler: handler as *const () as usize,
                 flags: SA_SIGINFO | SA_RESTART | SA_RESTORER,
                 restorer: restorer as *const () as usize,
-                mask: 0,
+                mask: [0; 2],
             };
-            let mut old = KSigaction { handler: 0, flags: 0, restorer: 0, mask: 0 };
+            let mut old = KSigaction { handler: 0, flags: 0, restorer: 0, mask: [0; 2] };
             let r = sys4(
-                NR_RT_SIGACTION,
+                nr::RT_SIGACTION,
                 i(signal),
                 &new as *const KSigaction as usize,
                 &mut old as *mut KSigaction as usize,

@@ -1,11 +1,16 @@
 //! A private, minimal stand-in for the `libc` crate on the `fullrust` target.
 //!
-//! `fullrust` (`x86_64-unknown-linux-fullrust`) is the Linux kernel ABI with no
-//! C library, so mio's ordinary Linux code paths (epoll selector, eventfd
+//! `fullrust` (`{x86_64,i686,aarch64}-unknown-linux-fullrust`,
+//! `armv7-unknown-linux-fullrusteabihf`) is the Linux kernel ABI with no C
+//! library, so mio's ordinary Linux code paths (epoll selector, eventfd
 //! waker, `net`/`tcp`/`udp`/`uds`, `pipe`) are compiled unchanged and resolve their
 //! `libc::…` paths to this module instead. It supplies exactly the types,
-//! constants and functions those paths use, with Linux x86_64 layouts and
-//! values, implemented as raw `syscall` instructions.
+//! constants and functions those paths use, with the Linux layouts and values
+//! of each supported architecture (the constants below are the same on all
+//! four; only `epoll_event` and `sockaddr_storage`'s alignment differ). The
+//! functions are raw system calls through fullrust std's
+//! `std::os::fullrust::syscall`, whose `nr` table is the target
+//! architecture's own, so no per-architecture `asm!` lives here.
 //!
 //! One deliberate difference from libc: the functions return the **raw kernel
 //! result** (`-errno` on failure) instead of `-1` + `errno`, since there is no
@@ -15,7 +20,8 @@
 //! calls on the Linux path, in `pipe.rs`, are routed through `syscall!` too.
 #![allow(dead_code, non_camel_case_types, non_upper_case_globals, clippy::missing_safety_doc)]
 
-use core::arch::asm;
+use std::io;
+use std::os::fullrust::syscall::{self as sc, nr};
 
 // ---------------------------------------------------------------------------
 // Primitive types
@@ -32,7 +38,7 @@ pub(crate) type socklen_t = u32;
 pub(crate) type sa_family_t = u16;
 
 // ---------------------------------------------------------------------------
-// Structs (Linux x86_64 layouts)
+// Structs (Linux layouts)
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
@@ -84,14 +90,19 @@ pub(crate) struct sockaddr_un {
 #[derive(Clone, Copy)]
 pub(crate) struct sockaddr_storage {
     pub ss_family: sa_family_t,
-    __ss_pad1: [u8; 6],
-    __ss_align: u64,
-    __ss_pad2: [u8; 112],
+    __ss_pad1: [u8; SS_ALIGN - 2],
+    // glibc: `unsigned long`, so 8-aligned on 64-bit and 4-aligned on 32-bit.
+    __ss_align: usize,
+    __ss_pad2: [u8; 128 - 2 * SS_ALIGN],
 }
+const SS_ALIGN: usize = core::mem::size_of::<usize>();
 
 /// `struct epoll_event`. On x86_64 the kernel declares it
 /// `__attribute__((packed))` (12 bytes), unlike every other architecture.
-#[repr(C, packed)]
+/// i386 has the same 12-byte layout naturally (`u64` is 4-aligned there);
+/// arm and aarch64 pad it to 16 bytes.
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 #[derive(Clone, Copy)]
 pub(crate) struct epoll_event {
     pub events: u32,
@@ -100,17 +111,20 @@ pub(crate) struct epoll_event {
 
 // Compile-time layout checks against the kernel ABI.
 const _: () = {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     assert!(core::mem::size_of::<epoll_event>() == 12);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    assert!(core::mem::size_of::<epoll_event>() == 16);
     assert!(core::mem::size_of::<sockaddr>() == 16);
     assert!(core::mem::size_of::<sockaddr_in>() == 16);
     assert!(core::mem::size_of::<sockaddr_in6>() == 28);
     assert!(core::mem::size_of::<sockaddr_un>() == 110);
     assert!(core::mem::size_of::<sockaddr_storage>() == 128);
-    assert!(core::mem::align_of::<sockaddr_storage>() == 8);
+    assert!(core::mem::align_of::<sockaddr_storage>() == core::mem::size_of::<usize>());
 };
 
 // ---------------------------------------------------------------------------
-// Constants (Linux x86_64 values)
+// Constants (Linux values; identical on x86_64, x86, arm and aarch64)
 // ---------------------------------------------------------------------------
 
 // errno
@@ -168,65 +182,44 @@ pub(crate) const EPOLLONESHOT: c_int = 1 << 30;
 pub(crate) const EPOLLET: c_int = 1 << 31;
 
 // ---------------------------------------------------------------------------
-// Raw syscalls (x86_64: nr in rax, args rdi rsi rdx r10 r8 r9; rcx/r11 clobbered)
+// Raw syscalls, through fullrust std (the target architecture's own numbers)
 // ---------------------------------------------------------------------------
 
-const NR_IOCTL: usize = 16;
-const NR_CLOSE: usize = 3;
-const NR_SOCKET: usize = 41;
-const NR_CONNECT: usize = 42;
-const NR_BIND: usize = 49;
-const NR_LISTEN: usize = 50;
-const NR_SOCKETPAIR: usize = 53;
-const NR_SETSOCKOPT: usize = 54;
-const NR_GETSOCKOPT: usize = 55;
-const NR_FCNTL: usize = 72;
-const NR_EPOLL_WAIT: usize = 232;
-const NR_EPOLL_CTL: usize = 233;
-const NR_ACCEPT4: usize = 288;
-const NR_EVENTFD2: usize = 290;
-const NR_EPOLL_CREATE1: usize = 291;
-const NR_PIPE2: usize = 293;
-
+/// Re-encode std's decoded result as the raw kernel return (`-errno`).
+#[inline]
+fn raw(r: io::Result<usize>) -> isize {
+    match r {
+        Ok(v) => v as isize,
+        Err(e) => -(e.raw_os_error().unwrap_or(5 /* EIO */) as isize),
+    }
+}
 #[inline]
 unsafe fn sys1(n: usize, a: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a,
-        lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall1(n, a))
 }
 #[inline]
 unsafe fn sys2(n: usize, a: usize, b: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b,
-        lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall2(n, a, b))
 }
 #[inline]
 unsafe fn sys3(n: usize, a: usize, b: usize, c: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b, in("rdx") c,
-        lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall3(n, a, b, c))
 }
 #[inline]
 unsafe fn sys4(n: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b, in("rdx") c,
-        in("r10") d, lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-    r
+    raw(sc::syscall4(n, a, b, c, d))
 }
 #[inline]
 unsafe fn sys5(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
-    let r: isize;
-    asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a, in("rsi") b, in("rdx") c,
-        in("r10") d, in("r8") e, lateout("rcx") _, lateout("r11") _,
-        options(nostack, preserves_flags));
-    r
+    raw(sc::syscall5(n, a, b, c, d, e))
+}
+#[inline]
+unsafe fn sys6(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> isize {
+    raw(sc::syscall6(n, a, b, c, d, e, f))
 }
 
 // Integer arguments are sign-extended (`as isize as usize`) exactly as the C
-// ABI would pass an `int` in a 64-bit register; the kernel truncates to `int`.
+// ABI would pass an `int` in a register; the kernel truncates to `int`.
 #[inline]
 fn i(v: c_int) -> usize {
     v as isize as usize
@@ -237,27 +230,27 @@ fn i(v: c_int) -> usize {
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe fn close(fd: c_int) -> c_int {
-    sys1(NR_CLOSE, i(fd)) as c_int
+    sys1(nr::CLOSE, i(fd)) as c_int
 }
 
 pub(crate) unsafe fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
-    sys3(NR_SOCKET, i(domain), i(ty), i(protocol)) as c_int
+    sys3(nr::SOCKET, i(domain), i(ty), i(protocol)) as c_int
 }
 
 pub(crate) unsafe fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int {
-    sys4(NR_SOCKETPAIR, i(domain), i(ty), i(protocol), sv as usize) as c_int
+    sys4(nr::SOCKETPAIR, i(domain), i(ty), i(protocol), sv as usize) as c_int
 }
 
 pub(crate) unsafe fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
-    sys3(NR_BIND, i(fd), addr as usize, len as usize) as c_int
+    sys3(nr::BIND, i(fd), addr as usize, len as usize) as c_int
 }
 
 pub(crate) unsafe fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
-    sys3(NR_CONNECT, i(fd), addr as usize, len as usize) as c_int
+    sys3(nr::CONNECT, i(fd), addr as usize, len as usize) as c_int
 }
 
 pub(crate) unsafe fn listen(fd: c_int, backlog: c_int) -> c_int {
-    sys2(NR_LISTEN, i(fd), i(backlog)) as c_int
+    sys2(nr::LISTEN, i(fd), i(backlog)) as c_int
 }
 
 pub(crate) unsafe fn accept4(
@@ -266,7 +259,7 @@ pub(crate) unsafe fn accept4(
     len: *mut socklen_t,
     flags: c_int,
 ) -> c_int {
-    sys4(NR_ACCEPT4, i(fd), addr as usize, len as usize, i(flags)) as c_int
+    sys4(nr::ACCEPT4, i(fd), addr as usize, len as usize, i(flags)) as c_int
 }
 
 pub(crate) unsafe fn setsockopt(
@@ -276,7 +269,7 @@ pub(crate) unsafe fn setsockopt(
     value: *const c_void,
     len: socklen_t,
 ) -> c_int {
-    sys5(NR_SETSOCKOPT, i(fd), i(level), i(name), value as usize, len as usize) as c_int
+    sys5(nr::SETSOCKOPT, i(fd), i(level), i(name), value as usize, len as usize) as c_int
 }
 
 pub(crate) unsafe fn getsockopt(
@@ -286,32 +279,32 @@ pub(crate) unsafe fn getsockopt(
     value: *mut c_void,
     len: *mut socklen_t,
 ) -> c_int {
-    sys5(NR_GETSOCKOPT, i(fd), i(level), i(name), value as usize, len as usize) as c_int
+    sys5(nr::GETSOCKOPT, i(fd), i(level), i(name), value as usize, len as usize) as c_int
 }
 
 /// Three-argument `fcntl(fd, cmd, arg)` (all mio uses on Linux-ABI paths).
 pub(crate) unsafe fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int {
-    sys3(NR_FCNTL, i(fd), i(cmd), i(arg)) as c_int
+    sys3(nr::FCNTL, i(fd), i(cmd), i(arg)) as c_int
 }
 
 pub(crate) unsafe fn ioctl(fd: c_int, request: c_ulong, arg: *const c_int) -> c_int {
-    sys3(NR_IOCTL, i(fd), request as usize, arg as usize) as c_int
+    sys3(nr::IOCTL, i(fd), request as usize, arg as usize) as c_int
 }
 
 pub(crate) unsafe fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
-    sys2(NR_PIPE2, fds as usize, i(flags)) as c_int
+    sys2(nr::PIPE2, fds as usize, i(flags)) as c_int
 }
 
 pub(crate) unsafe fn eventfd(initval: c_uint, flags: c_int) -> c_int {
-    sys2(NR_EVENTFD2, initval as usize, i(flags)) as c_int
+    sys2(nr::EVENTFD2, initval as usize, i(flags)) as c_int
 }
 
 pub(crate) unsafe fn epoll_create1(flags: c_int) -> c_int {
-    sys1(NR_EPOLL_CREATE1, i(flags)) as c_int
+    sys1(nr::EPOLL_CREATE1, i(flags)) as c_int
 }
 
 pub(crate) unsafe fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut epoll_event) -> c_int {
-    sys4(NR_EPOLL_CTL, i(epfd), i(op), i(fd), event as usize) as c_int
+    sys4(nr::EPOLL_CTL, i(epfd), i(op), i(fd), event as usize) as c_int
 }
 
 pub(crate) unsafe fn epoll_wait(
@@ -320,5 +313,7 @@ pub(crate) unsafe fn epoll_wait(
     maxevents: c_int,
     timeout: c_int,
 ) -> c_int {
-    sys4(NR_EPOLL_WAIT, i(epfd), events as usize, i(maxevents), i(timeout)) as c_int
+    // `epoll_pwait` with no signal mask is `epoll_wait`, and unlike the latter
+    // it exists on every architecture (aarch64 has no `epoll_wait`).
+    sys6(nr::EPOLL_PWAIT, i(epfd), events as usize, i(maxevents), i(timeout), 0, 0) as c_int
 }

@@ -1,18 +1,28 @@
 //! `target_os = "fullrust"`: a private, libc-free stand-in for the `libc`
 //! crate, covering exactly what socket2's `sys/unix.rs` uses on Linux.
 //!
-//! fullrust is ABI-identical to `x86_64-unknown-linux-gnu` but links no libc,
-//! so instead of forking socket2's backend we let upstream's own Linux code
-//! (every `target_os = "linux"` branch) run on top of this module:
+//! fullrust (`{x86_64,i686,aarch64}-unknown-linux-fullrust`,
+//! `armv7-unknown-linux-fullrusteabihf`) is ABI-identical to the matching
+//! `*-linux-gnu` target but links no libc, so instead of forking socket2's
+//! backend we let upstream's own Linux code (every `target_os = "linux"`
+//! branch) run on top of this module:
 //!
-//! * types are the Linux x86-64 (glibc) layouts, checked at compile time
-//!   against sizes/alignments taken from the real `libc` crate;
-//! * constants were generated from `libc` 0.2.189 on x86_64-unknown-linux-gnu;
-//! * functions are raw `syscall` instructions. They return the kernel's
-//!   `-errno` directly (there is no errno variable); the fullrust arm of
-//!   socket2's `syscall!` macro turns a negative result into
-//!   `io::Error::from_raw_os_error`. They are only ever called through that
-//!   macro.
+//! * types are the Linux (glibc) layouts of each architecture, checked at
+//!   compile time against sizes/alignments taken from the real `libc` crate.
+//!   32-bit targets use the 64-bit-time forms: `time_t`/`suseconds_t` are
+//!   `i64` and `SO_RCVTIMEO`/`SO_SNDTIMEO` are the kernel's `*_NEW` options
+//!   (glibc with `_TIME_BITS=64`), and `off_t` is 64-bit everywhere
+//!   (`sendfile` is `sendfile64` on 32-bit);
+//! * constants were generated from `libc` 0.2.189 on x86_64-unknown-linux-gnu
+//!   and are the same on i686, armv7 and aarch64 (all use the asm-generic
+//!   socket/fcntl values), except the two timeouts above;
+//! * functions are raw system calls through fullrust std's
+//!   `std::os::fullrust::syscall`, whose `nr` table is the target
+//!   architecture's own (`poll` is `ppoll`, which every architecture has).
+//!   They return the kernel's `-errno` directly (there is no errno variable);
+//!   the fullrust arm of socket2's `syscall!` macro turns a negative result
+//!   into `io::Error::from_raw_os_error`. They are only ever called through
+//!   that macro.
 //!
 //! Plus one fullrust-only extension (not in upstream socket2):
 //! `Socket::peer_cred` (`SO_PEERCRED`).
@@ -21,7 +31,7 @@
 use std::mem::{align_of, size_of};
 
 // ---------------------------------------------------------------------------
-// Primitive types (x86-64 Linux).
+// Primitive types (Linux; LP64 on x86_64/aarch64, ILP32 on x86/arm).
 // ---------------------------------------------------------------------------
 
 pub(crate) use std::ffi::{c_char, c_int, c_short, c_uint, c_ulong, c_ushort, c_void};
@@ -41,7 +51,7 @@ pub(crate) type uid_t = u32;
 pub(crate) type gid_t = u32;
 
 // ---------------------------------------------------------------------------
-// Structs: Linux x86-64 layouts, field names as in the `libc` crate.
+// Structs: Linux layouts, field names as in the `libc` crate.
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
@@ -94,7 +104,7 @@ pub struct sockaddr_un {
 #[derive(Copy, Clone, Debug)]
 pub struct sockaddr_storage {
     pub ss_family: sa_family_t,
-    __ss_pad2: [u8; 128 - 2 - 8],
+    __ss_pad2: [u8; 128 - 2 - size_of::<size_t>()],
     __ss_align: size_t,
 }
 
@@ -215,44 +225,29 @@ pub struct ucred {
 // Syscalls. Each returns the raw kernel result (`-errno` on failure).
 // ---------------------------------------------------------------------------
 
-mod nr {
-    pub const POLL: usize = 7;
-    pub const SENDFILE: usize = 40;
-    pub const SOCKET: usize = 41;
-    pub const CONNECT: usize = 42;
-    pub const ACCEPT: usize = 43;
-    pub const SENDTO: usize = 44;
-    pub const RECVFROM: usize = 45;
-    pub const SENDMSG: usize = 46;
-    pub const RECVMSG: usize = 47;
-    pub const SHUTDOWN: usize = 48;
-    pub const BIND: usize = 49;
-    pub const LISTEN: usize = 50;
-    pub const GETSOCKNAME: usize = 51;
-    pub const GETPEERNAME: usize = 52;
-    pub const SOCKETPAIR: usize = 53;
-    pub const SETSOCKOPT: usize = 54;
-    pub const GETSOCKOPT: usize = 55;
-    pub const FCNTL: usize = 72;
-    pub const ACCEPT4: usize = 288;
-}
+use std::os::fullrust::syscall::{self as sys, nr};
 
+/// Raw syscall through fullrust std, re-encoded as the kernel's `-errno`.
 #[inline]
 unsafe fn sc(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> isize {
-    let r: isize;
     // SAFETY: the caller upholds the syscall's own contract.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n as isize => r,
-            in("rdi") a, in("rsi") b, in("rdx") c,
-            in("r10") d, in("r8") e, in("r9") f,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack, preserves_flags)
-        );
+    match unsafe { sys::syscall6(n, a, b, c, d, e, f) } {
+        Ok(v) => v as isize,
+        Err(e) => -(e.raw_os_error().unwrap_or(5 /* EIO */) as isize),
     }
-    r
 }
+
+/// `ppoll` with a 64-bit `timespec` on every architecture (`ppoll_time64` on
+/// 32-bit targets).
+#[cfg(target_pointer_width = "64")]
+const NR_PPOLL: usize = nr::PPOLL;
+#[cfg(target_pointer_width = "32")]
+const NR_PPOLL: usize = nr::PPOLL_TIME64;
+/// `sendfile` with a 64-bit `off_t` (`sendfile64` on 32-bit targets).
+#[cfg(target_pointer_width = "64")]
+const NR_SENDFILE: usize = nr::SENDFILE;
+#[cfg(target_pointer_width = "32")]
+const NR_SENDFILE: usize = nr::SENDFILE64;
 
 pub(crate) unsafe fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
     unsafe { sc(nr::SOCKET, domain as usize, ty as usize, protocol as usize, 0, 0, 0) as c_int }
@@ -272,8 +267,9 @@ pub(crate) unsafe fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -
 pub(crate) unsafe fn listen(fd: c_int, backlog: c_int) -> c_int {
     unsafe { sc(nr::LISTEN, fd as usize, backlog as usize, 0, 0, 0, 0) as c_int }
 }
+/// `accept` is `accept4(.., 0)` (i386 has no direct `accept` syscall).
 pub(crate) unsafe fn accept(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
-    unsafe { sc(nr::ACCEPT, fd as usize, addr as usize, len as usize, 0, 0, 0) as c_int }
+    unsafe { sc(nr::ACCEPT4, fd as usize, addr as usize, len as usize, 0, 0, 0) as c_int }
 }
 pub(crate) unsafe fn accept4(
     fd: c_int,
@@ -354,8 +350,25 @@ pub(crate) unsafe fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize
 pub(crate) unsafe fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
     unsafe { sc(nr::SENDMSG, fd as usize, msg as usize, flags as usize, 0, 0, 0) }
 }
+/// `poll(fds, nfds, timeout_ms)` as `ppoll(fds, nfds, timeout, NULL, 8)`
+/// (aarch64 has no `poll`).
 pub(crate) unsafe fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int {
-    unsafe { sc(nr::POLL, fds as usize, nfds as usize, timeout as usize, 0, 0, 0) as c_int }
+    #[repr(C)]
+    struct Timespec64 {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    let ts;
+    let tp = if timeout < 0 {
+        core::ptr::null()
+    } else {
+        ts = Timespec64 {
+            tv_sec: (timeout / 1000) as i64,
+            tv_nsec: (timeout % 1000) as i64 * 1_000_000,
+        };
+        &ts as *const Timespec64
+    };
+    unsafe { sc(NR_PPOLL, fds as usize, nfds as usize, tp as usize, 0, 8, 0) as c_int }
 }
 /// `fcntl(fd, cmd[, arg])`: C-variadic in libc; the fullrust `syscall!` arm
 /// passes `0` for the two-argument form (the kernel ignores it).
@@ -363,7 +376,7 @@ pub(crate) unsafe fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int {
     unsafe { sc(nr::FCNTL, fd as usize, cmd as usize, arg as usize, 0, 0, 0) as c_int }
 }
 pub(crate) unsafe fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut off_t, count: size_t) -> ssize_t {
-    unsafe { sc(nr::SENDFILE, out_fd as usize, in_fd as usize, offset as usize, count, 0, 0) }
+    unsafe { sc(NR_SENDFILE, out_fd as usize, in_fd as usize, offset as usize, count, 0, 0) }
 }
 
 // ---------------------------------------------------------------------------
@@ -421,32 +434,37 @@ impl crate::Socket {
 
 // ---------------------------------------------------------------------------
 // Layout checks: size/alignment of each struct as reported by the real
-// `libc` crate on x86_64-unknown-linux-gnu.
+// `libc` crate on the matching `*-linux-gnu` target (`P` is the pointer size;
+// `time_t` is 64-bit everywhere, as with glibc's `_TIME_BITS=64`).
 // ---------------------------------------------------------------------------
 
+const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<in6_addr>() == 16 && align_of::<in6_addr>() == 4);
 const _: () = assert!(size_of::<in_addr>() == 4 && align_of::<in_addr>() == 4);
-const _: () = assert!(size_of::<iovec>() == 16 && align_of::<iovec>() == 8);
+const _: () = assert!(size_of::<iovec>() == 2 * P && align_of::<iovec>() == P);
 const _: () = assert!(size_of::<ip_mreq>() == 8 && align_of::<ip_mreq>() == 4);
 const _: () = assert!(size_of::<ip_mreq_source>() == 12 && align_of::<ip_mreq_source>() == 4);
 const _: () = assert!(size_of::<ip_mreqn>() == 12 && align_of::<ip_mreqn>() == 4);
 const _: () = assert!(size_of::<ipv6_mreq>() == 20 && align_of::<ipv6_mreq>() == 4);
 const _: () = assert!(size_of::<linger>() == 8 && align_of::<linger>() == 4);
-const _: () = assert!(size_of::<msghdr>() == 56 && align_of::<msghdr>() == 8);
+const _: () = assert!(size_of::<msghdr>() == 7 * P && align_of::<msghdr>() == P);
+const _: () = assert!(size_of::<cmsghdr>() == P + 8 && align_of::<cmsghdr>() == P);
 const _: () = assert!(size_of::<pollfd>() == 8 && align_of::<pollfd>() == 4);
 const _: () = assert!(size_of::<sock_filter>() == 8 && align_of::<sock_filter>() == 4);
-const _: () = assert!(size_of::<sock_fprog>() == 16 && align_of::<sock_fprog>() == 8);
+const _: () = assert!(size_of::<sock_fprog>() == 2 * P && align_of::<sock_fprog>() == P);
 const _: () = assert!(size_of::<sockaddr>() == 16 && align_of::<sockaddr>() == 2);
 const _: () = assert!(size_of::<sockaddr_in>() == 16 && align_of::<sockaddr_in>() == 4);
 const _: () = assert!(size_of::<sockaddr_in6>() == 28 && align_of::<sockaddr_in6>() == 4);
-const _: () = assert!(size_of::<sockaddr_storage>() == 128 && align_of::<sockaddr_storage>() == 8);
+const _: () = assert!(size_of::<sockaddr_storage>() == 128 && align_of::<sockaddr_storage>() == P);
 const _: () = assert!(size_of::<sockaddr_un>() == 110 && align_of::<sockaddr_un>() == 2);
 const _: () = assert!(size_of::<sockaddr_vm>() == 16 && align_of::<sockaddr_vm>() == 4);
-const _: () = assert!(size_of::<timeval>() == 16 && align_of::<timeval>() == 8);
+// 8-aligned except on i386, where `i64` is 4-aligned.
+const _: () = assert!(size_of::<timeval>() == 16 && align_of::<timeval>() == align_of::<i64>());
 const _: () = assert!(size_of::<ucred>() == 12 && align_of::<ucred>() == 4);
 
 // ---------------------------------------------------------------------------
-// Constants (generated from libc 0.2.189, x86_64-unknown-linux-gnu).
+// Constants (generated from libc 0.2.189, x86_64-unknown-linux-gnu; checked
+// equal on i686, armv7 and aarch64 `*-linux-gnu` except the two timeouts).
 // ---------------------------------------------------------------------------
 
 pub const AF_INET: c_int = 2;
@@ -558,11 +576,19 @@ pub const SO_PASSCRED: c_int = 16;
 pub const SO_PRIORITY: c_int = 12;
 pub const SO_PROTOCOL: c_int = 38;
 pub const SO_RCVBUF: c_int = 8;
+/// `SO_RCVTIMEO_OLD` on 64-bit; `SO_RCVTIMEO_NEW` (64-bit `timeval`) on 32-bit.
+#[cfg(target_pointer_width = "64")]
 pub const SO_RCVTIMEO: c_int = 20;
+#[cfg(target_pointer_width = "32")]
+pub const SO_RCVTIMEO: c_int = 66;
 pub const SO_REUSEADDR: c_int = 2;
 pub const SO_REUSEPORT: c_int = 15;
 pub const SO_SNDBUF: c_int = 7;
+/// `SO_SNDTIMEO_OLD` on 64-bit; `SO_SNDTIMEO_NEW` (64-bit `timeval`) on 32-bit.
+#[cfg(target_pointer_width = "64")]
 pub const SO_SNDTIMEO: c_int = 21;
+#[cfg(target_pointer_width = "32")]
+pub const SO_SNDTIMEO: c_int = 67;
 pub const SO_TYPE: c_int = 3;
 pub const TCP_CONGESTION: c_int = 13;
 pub const TCP_CORK: c_int = 3;
