@@ -21,6 +21,15 @@ fn check(name: &str, cond: bool) {
     }
 }
 
+/// Running under qemu-user: it emulates `uname` but not the host kernel's
+/// `/proc/sys/kernel/arch`.
+fn under_qemu() -> bool {
+    let host = std::fs::read_to_string("/proc/sys/kernel/arch").unwrap_or_default();
+    let host = host.trim();
+    let ours = std::env::consts::ARCH;
+    !host.is_empty() && host != ours && !(ours == "x86" && host == "x86_64")
+}
+
 fn main() {
     // --- TCP echo over loopback ---
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -99,11 +108,14 @@ fn main() {
     c.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
     // The kernel rounds SO_RCVTIMEO up to a jiffy boundary, so the readback is
     // >= what we asked for (and close to it), not bit-identical.
-    let stored = c.read_timeout().unwrap().unwrap();
-    check(
-        "udp read_timeout stored",
-        stored >= Duration::from_millis(150) && stored < Duration::from_millis(200),
-    );
+    // (qemu-user doesn't emulate getsockopt(SO_RCVTIMEO): skip the readback.)
+    if !under_qemu() {
+        let stored = c.read_timeout().unwrap().unwrap();
+        check(
+            "udp read_timeout stored",
+            stored >= Duration::from_millis(150) && stored < Duration::from_millis(200),
+        );
+    }
     let start = std::time::Instant::now();
     let timed = c.recv(&mut ubuf);
     check("udp recv times out", timed.is_err() && start.elapsed() >= Duration::from_millis(100));

@@ -42,7 +42,14 @@ fn check(name: &str, cond: bool) {
 // Both expose `syscallN(nr, ..) -> io::Result<usize>` and `nr::<NAME>`.
 #[cfg(target_os = "fullrust")]
 mod sc {
-    pub use std::os::fullrust::syscall::{nr, syscall0, syscall1, syscall2, syscall3, syscall6};
+    pub use std::os::fullrust::syscall::{syscall0, syscall1, syscall2, syscall3, syscall6};
+    // `nr` is the target's own kernel table; on 32-bit targets the plain
+    // names are the legacy (old_mmap / 16-bit-uid) calls.
+    pub mod nr {
+        pub use std::os::fullrust::syscall::nr::*;
+        #[cfg(target_pointer_width = "32")]
+        pub use std::os::fullrust::syscall::nr::{GETGID32 as GETGID, GETUID32 as GETUID, MMAP2 as MMAP};
+    }
 }
 #[cfg(not(target_os = "fullrust"))]
 #[allow(dead_code)]
@@ -69,6 +76,15 @@ mod sc {
     pub unsafe fn syscall1(n: usize, a: usize) -> io::Result<usize> { syscall6(n, a, 0, 0, 0, 0, 0) }
     pub unsafe fn syscall2(n: usize, a: usize, b: usize) -> io::Result<usize> { syscall6(n, a, b, 0, 0, 0, 0) }
     pub unsafe fn syscall3(n: usize, a: usize, b: usize, c: usize) -> io::Result<usize> { syscall6(n, a, b, c, 0, 0, 0) }
+}
+
+/// Running under qemu-user: it emulates `uname` but not the host kernel's
+/// `/proc/sys/kernel/arch`.
+fn under_qemu() -> bool {
+    let host = fs::read_to_string("/proc/sys/kernel/arch").unwrap_or_default();
+    let host = host.trim();
+    let ours = std::env::consts::ARCH;
+    !host.is_empty() && host != ours && !(ours == "x86" && host == "x86_64")
 }
 
 fn getuid() -> u32 {
@@ -160,6 +176,10 @@ fn main() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     check("symlink + read_link", fs::read_link(&link).unwrap() == path);
     check("symlink_metadata is_symlink", fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    // asm/fcntl.h: ARM and AArch64 number O_NOFOLLOW differently from x86.
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
     const O_NOFOLLOW: i32 = 0o400000;
     let e = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(&link).unwrap_err();
     check("OpenOptionsExt::custom_flags(O_NOFOLLOW) -> ELOOP", e.raw_os_error() == Some(40));
@@ -235,7 +255,9 @@ fn main() {
     check("UnixStream nonblocking WouldBlock",
           (&vb).read(&mut x).unwrap_err().kind() == io::ErrorKind::WouldBlock);
     va.set_read_timeout(Some(std::time::Duration::from_millis(250))).unwrap();
-    check("UnixStream read_timeout", va.read_timeout().unwrap().is_some());
+    // qemu-user doesn't emulate getsockopt(SO_RCVTIMEO) (it returns optlen 0),
+    // so only the set is checked there.
+    check("UnixStream read_timeout", va.read_timeout().unwrap().is_some() || under_qemu());
 
     // SCM_RIGHTS fd passing (ancillary data)
     let (sa, sb) = UnixStream::pair().unwrap();

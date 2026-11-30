@@ -7,7 +7,8 @@ kernel through raw `syscall` instructions instead of libc. An **ordinary crate �
 no code changes, no attributes, no `fullrust` dependency** — compiles to a static
 `x86_64-unknown-linux-fullrust` ELF that links **no libc and no C runtime**: no
 interpreter (`PT_INTERP`), no `.dynamic` section, zero `NEEDED` libraries. The
-only thing the binary needs to run is the Linux kernel.
+only thing the binary needs to run is the Linux kernel. The same works for
+**aarch64, i686 and armv7** Linux (see [Targets](#targets)).
 
 You use it as a **GitHub Action** or a **Docker image** — no local toolchain to
 install, no nightly, no `-Z build-std`, no target JSON.
@@ -50,6 +51,16 @@ leaves the binary under `target/x86_64-unknown-linux-fullrust/release/`.
     args: --release --bin myapp
 ```
 
+For another architecture, set `target:` (the binary then lands under
+`target/<triple>/release/`):
+
+```yaml
+- uses: KarpelesLab/fullrust@master
+  with:
+    target: aarch64-unknown-linux-fullrust
+    args: --release --bin myapp
+```
+
 ### Attach a static binary to a GitHub Release
 
 ```yaml
@@ -87,6 +98,7 @@ jobs:
 |---|---|---|
 | `command` | `build` | cargo subcommand: `build`, `test`, `run`, `clippy`, … |
 | `args` | `--release` | extra cargo args, e.g. `--release --bin myapp --no-default-features` |
+| `target` | *(image default: `x86_64-unknown-linux-fullrust`)* | the target triple — see [Targets](#targets) |
 | `working-directory` | `.` | the crate to build |
 | `image` | `ghcr.io/karpeleslab/fullrust:latest` | pin a Rust version (see [Versions](#versions)) |
 | `no-ecosystem` | `false` | skip the ecosystem `[patch.crates-io]` injection (getrandom, rustix, mio, tokio, socket2) |
@@ -108,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: cargo build --release
+      # another target: CARGO_BUILD_TARGET=aarch64-unknown-linux-fullrust cargo build --release
 ```
 
 ## Build locally with Docker
@@ -120,6 +133,36 @@ docker run --rm -v "$PWD":/src ghcr.io/karpeleslab/fullrust:latest build --relea
 ```
 
 The binary lands in your crate's `target/x86_64-unknown-linux-fullrust/release/`.
+Pick another target with `CARGO_BUILD_TARGET`:
+
+```console
+docker run --rm -v "$PWD":/src -e CARGO_BUILD_TARGET=aarch64-unknown-linux-fullrust \
+    ghcr.io/karpeleslab/fullrust:latest build --release
+# → target/aarch64-unknown-linux-fullrust/release/
+```
+
+---
+
+## Targets
+
+| target | arch | notes |
+|---|---|---|
+| `x86_64-unknown-linux-fullrust` | x86-64 | the default |
+| `aarch64-unknown-linux-fullrust` | 64-bit Arm (ARMv8-A) | |
+| `i686-unknown-linux-fullrust` | 32-bit x86 (Pentium 4 / SSE2) | |
+| `armv7-unknown-linux-fullrusteabihf` | ARMv7-A, hard-float | **`panic = abort`**: no unwinding, so no `catch_unwind` |
+
+Every image ships all of them; the default is set by `CARGO_BUILD_TARGET`
+(image env) and changed with the action's `target:` input, `docker run -e
+CARGO_BUILD_TARGET=…`, or the variable in a `container:` job. `docker run --rm
+ghcr.io/karpeleslab/fullrust:<tag> cat /opt/fullrust/targets` lists what an
+image has — images built before multi-arch support have only x86_64.
+
+`cargo run` / `cargo test` work for every target inside the image: i686 runs
+natively on an x86-64 host, and the image bundles `qemu-aarch64`/`qemu-arm` as
+cargo's runner for aarch64 and armv7. To run those binaries on an x86-64 host
+outside the image, install qemu-user (`apt install qemu-user-static
+binfmt-support` registers it, so they then start like native ones).
 
 ---
 
@@ -169,7 +212,8 @@ rewritten on raw syscalls:
   pipes, `wait`).
 - **Networking** — TCP/UDP with a self-contained DNS resolver (`/etc/hosts` +
   `/etc/resolv.conf`, no NSS).
-- **Panics unwind** (`catch_unwind`, `Drop` during unwind), and
+- **Panics unwind** (`catch_unwind`, `Drop` during unwind; armv7 is
+  `panic = abort`), and
   `RUST_BACKTRACE=1` prints **symbolized backtraces** — with no libunwind and no
   libc, via an in-tree pure-Rust unwinder.
 - **Math** — the full C libm, in pure Rust (rust-lang's `libm`, shipped in
@@ -201,8 +245,9 @@ With no libc, the `libc`/`nix` crates aren't available. Instead:
   `std::os::fullrust::{ffi, process}` are re-exports of the same `os::unix`
   items, so older code that uses them keeps working.
 - **`std::os::fullrust::syscall`** — the raw escape hatch for *any* syscall:
-  `syscall0`…`syscall6` make the raw `syscall` instruction and turn a `-errno`
-  return into an `io::Error`. It also has `nr` (every x86-64 syscall number) and
+  `syscall0`…`syscall6` make the raw syscall (`syscall`, `svc 0` or `int 0x80`)
+  and turn a `-errno` return into an `io::Error`. It also has `nr` (the
+  target's complete syscall table, generated from the kernel's) and
   `errno` (the Linux error numbers). It needs
   `#[cfg(target_os = "fullrust")]` in portable code.
 - **`rustix`** (1.x, from the bundled ecosystem) — typed, safe wrappers such as
@@ -223,7 +268,8 @@ let err = Command::new("/bin/sh").arg0("sh").args(["-c", "echo hi"]).exec();
 
 ## Limitations
 
-- **Linux + x86-64 only** today.
+- **Linux only**: x86-64, AArch64, i686 and ARMv7 (hard-float). armv7 is
+  `panic = abort` (32-bit Arm's EHABI unwinding isn't implemented).
 - **Static only** — no dynamic linking; FFI into a `.so` cannot link (by design).
 - **Not the `unix` target family.** `cfg(unix)` is false — that's exactly what
   keeps the build graph libc-free. `std::os::unix` *exists*, but a third-party
@@ -279,7 +325,7 @@ as-is; only code that needs OS services *through* libc is excluded — on purpos
 ## How it's built (internals)
 
 fullrust is a source overlay on the Rust compiler that adds the built-in
-`x86_64-unknown-linux-fullrust` target and a `std::sys` backend on raw syscalls
+`*-unknown-linux-fullrust*` targets (see [Targets](#targets)) and a `std::sys` backend on raw syscalls
 (the allocator, native TLS, threads, fs/net/process, the pure-Rust unwinder and
 backtraces), packaged as a thin Docker image around the prebuilt toolchain. It
 tracks released Rust versions (the 10 newest minors, currently 1.91–1.100).

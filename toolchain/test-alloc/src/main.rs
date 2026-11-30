@@ -6,59 +6,18 @@
 //!   3. producer/consumer cross-thread frees (free on a non-owner thread),
 //!   4. fragmentation / RSS under random-size churn with a retained working set.
 //!
-//! Timing uses `std::time::Instant` (clock_gettime). RSS is read straight from
-//! `/proc/self/statm` via raw syscalls, because this libc-free target has no
-//! `std::fs` yet. Everything else is plain, unmodified std.
+//! Timing uses `std::time::Instant` (clock_gettime); RSS comes from
+//! `/proc/self/statm`. Everything is plain, unmodified std.
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-// ---------------------------------------------------------------------------
-// Raw-syscall RSS probe (no std::fs on this target).
-// ---------------------------------------------------------------------------
-mod sysc {
-    use core::arch::asm;
-    #[inline]
-    pub unsafe fn syscall3(n: usize, a: usize, b: usize, c: usize) -> isize {
-        let r;
-        asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c,
-             lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags));
-        r
-    }
-    pub const OPEN: usize = 2;
-    pub const READ: usize = 0;
-    pub const CLOSE: usize = 3;
-    pub const O_RDONLY: usize = 0;
-}
-
 /// Current resident set size in bytes, from /proc/self/statm (field 2 = pages).
 fn rss_bytes() -> usize {
-    let path = b"/proc/self/statm\0";
-    let fd = unsafe { sysc::syscall3(sysc::OPEN, path.as_ptr() as usize, sysc::O_RDONLY, 0) };
-    if fd < 0 {
-        return 0;
-    }
-    let mut buf = [0u8; 128];
-    let n = unsafe { sysc::syscall3(sysc::READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-    unsafe {
-        sysc::syscall3(sysc::CLOSE, fd as usize, 0, 0);
-    }
-    if n <= 0 {
-        return 0;
-    }
-    // Fields are space-separated decimals: "size resident shared ...".
-    let s = &buf[..n as usize];
-    let mut it = s.split(|&c| c == b' ');
-    let _size = it.next();
-    let resident = it.next().unwrap_or(b"0");
-    let mut pages = 0usize;
-    for &c in resident {
-        if c.is_ascii_digit() {
-            pages = pages * 10 + (c - b'0') as usize;
-        }
-    }
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages: usize = statm.split(' ').nth(1).and_then(|r| r.parse().ok()).unwrap_or(0);
     pages * 4096
 }
 

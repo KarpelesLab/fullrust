@@ -1,5 +1,8 @@
 # fullrust toolchain image — compile any Cargo project into a static, libc-free
-# `x86_64-unknown-linux-fullrust` binary.
+# `x86_64-unknown-linux-fullrust` binary (the default), or for any other
+# fullrust target the toolchain ships — `aarch64-unknown-linux-fullrust`,
+# `i686-unknown-linux-fullrust`, `armv7-unknown-linux-fullrusteabihf` — by
+# setting CARGO_BUILD_TARGET. /opt/fullrust/targets lists this image's targets.
 #
 # Like KarpelesLab/decryptd, this image is a thin package around a published
 # release asset: it downloads the prebuilt fullrust stage1 toolchain tarball
@@ -23,6 +26,19 @@
 # runs fine on the newer trixie base (forward-compatible glibc/libstdc++).
 FROM node:24-bookworm-slim AS node
 
+# qemu-user for `cargo run`/`cargo test` on the non-x86 fullrust targets (wired
+# up below as cargo's per-target runner). Only the two emulators we need are
+# taken from Debian's (static) qemu-user package — ~30 MB instead of the whole
+# package; i686 binaries run natively on the x86_64 host.
+FROM debian:trixie-slim AS qemu
+RUN set -eux; \
+    apt-get update; \
+    cd /tmp; apt-get download qemu-user; \
+    dpkg-deb -x qemu-user_*.deb /tmp/x; \
+    mkdir -p /qemu; \
+    cp /tmp/x/usr/bin/qemu-aarch64 /tmp/x/usr/bin/qemu-arm /qemu/; \
+    /qemu/qemu-aarch64 --version
+
 # Trixie (glibc 2.41 / libstdc++ from GCC 14), NOT bookworm: the host rustc/cargo
 # shipped in the toolchain asset are built on the ubuntu-24.04 CI runner and
 # require GLIBC_2.39 + GLIBCXX_3.4.32, which bookworm (glibc 2.36 / GCC 12) lacks.
@@ -36,9 +52,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=qemu /qemu/ /opt/fullrust/qemu/
 
 # The prebuilt stage1 toolchain + bootstrap cargo, a GitHub release asset (the
-# tarball extracts to `stage1/` + `cargo`). Override to pin a specific version.
+# tarball extracts to `stage1/` + `cargo`; its sysroot holds std for the host
+# and every fullrust target). Override to pin a specific version.
 ARG FULLRUST_TOOLCHAIN_URL
 RUN set -eux; \
     test -n "${FULLRUST_TOOLCHAIN_URL}"; \
@@ -65,16 +83,33 @@ RUN set -eux; \
       done; } > /opt/fullrust/cargo/config.toml; \
     chmod +x /usr/local/bin/fullrust-build
 
+# CARGO_BUILD_TARGET is the default target; override it (`docker run -e
+# CARGO_BUILD_TARGET=aarch64-unknown-linux-fullrust …`, or the action's
+# `target:` input) to build for another fullrust target. The runners make
+# `cargo run`/`cargo test` work for the non-x86 ones (harmless if absent).
 ENV FULLRUST_HOME=/opt/fullrust \
     RUSTC=/opt/fullrust/stage1/bin/rustc \
     CARGO_BUILD_TARGET=x86_64-unknown-linux-fullrust \
     CARGO_HOME=/opt/fullrust/cargo \
-    RUSTC_BOOTSTRAP=1
+    RUSTC_BOOTSTRAP=1 \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_FULLRUST_RUNNER=/opt/fullrust/qemu/qemu-aarch64 \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_FULLRUSTEABIHF_RUNNER=/opt/fullrust/qemu/qemu-arm
 
+# Record which fullrust targets this toolchain has std for (older toolchains:
+# x86_64 only) in /opt/fullrust/targets — the entrypoint validates
+# CARGO_BUILD_TARGET against it — and smoke-test each one.
 RUN set -eux; \
-    "$RUSTC" --print target-list | grep -q '^x86_64-unknown-linux-fullrust$'; \
+    for d in /opt/fullrust/stage1/lib/rustlib/*fullrust*/lib; do \
+      t="${d%/lib}"; echo "${t##*/}"; \
+    done | sort > /opt/fullrust/targets; \
+    cat /opt/fullrust/targets; \
+    grep -qx "$CARGO_BUILD_TARGET" /opt/fullrust/targets; \
+    for t in $(cat /opt/fullrust/targets); do \
+      "$RUSTC" --print target-list | grep -qx "$t"; \
+    done; \
     cargo --version >/dev/null; \
-    node --version >/dev/null
+    node --version >/dev/null; \
+    /opt/fullrust/qemu/qemu-arm --version >/dev/null
 
 WORKDIR /src
 ENTRYPOINT ["/usr/local/bin/fullrust-build"]

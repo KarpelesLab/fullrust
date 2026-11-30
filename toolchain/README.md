@@ -52,7 +52,10 @@ std (the pal backend) — *in progress*:
 ## bootstrap.toml notes
 
 - `download-ci-llvm = false` — CI LLVM artifacts expire for old release tags
-  (404), so LLVM is built from source once (`targets = "X86"` to keep it lean).
+  (404), so LLVM is built from source once, with only the backends the fullrust
+  targets need (`targets = "X86;AArch64;ARM"`). bootstrap's LLVM stamp ignores
+  `llvm.targets`, so `build-fork.sh` checks `llvm-config --targets-built` and
+  forces a reconfigure when a cached LLVM lacks a needed backend.
 - `optimized-compiler-builtins = false` — use pure-Rust intrinsics; avoids cc-rs
   and keeps the target genuinely C-free.
 - `rust.lld = true`, `llvm-tools = true` — ship `rust-lld` (the target's linker).
@@ -69,9 +72,35 @@ survive independently of the (gitignored) checkout:
 Automated flow (clone → apply overlay → build):
 
 ```console
-./build-fork.sh 1.100.0         # clones rust-1.100, applies overlay, builds
-./link-and-test.sh 1.100        # links the toolchain, builds + runs test-hello
+./build-fork.sh 1.100.0         # clones rust-1.100, applies overlay, builds host std
+                                # + std for EVERY fullrust target the overlay registers
+FULLRUST_TARGETS=x86_64 ./build-fork.sh 1.100.0   # quicker local build: a subset
+./run-tests.sh 1.100            # the CI test gate, x86_64
+./run-tests.sh 1.100 --target all            # … for every target built (what CI runs)
+./run-tests.sh 1.100 --target armv7 test-hello
+./link-and-test.sh 1.100 [aarch64]           # rustup-links the toolchain, runs test-hello
 ```
+
+Targets are named by triple or alias (`x86_64`, `i686`, `aarch64`, `armv7`);
+`toolchain/targets.sh` holds the shared logic. Which fullrust targets a minor
+has is never hardcoded: the build takes whatever the overlay registers in
+`supported_targets!`, the tests whatever std was built for — so a minor whose
+overlay predates a target keeps building.
+
+**Running the non-x86 targets.** x86_64 and i686 run natively on an x86-64 host
+(i686 needs the kernel's IA-32 emulation, on by default). aarch64 and armv7 run
+under qemu-user; the scripts pick, in order: cargo's
+`CARGO_TARGET_<TRIPLE>_RUNNER`, a registered `binfmt_misc` `qemu-<arch>`
+handler (direct exec — CI uses this), then a qemu binary in
+`$FULLRUST_QEMU_DIR`, `~/.local/qemu/qemu-{aarch64,arm}` or `qemu-<arch>[-static]`
+on `PATH`. Without `binfmt_misc`, tests that re-exec their own binary
+(`test-regress`'s exit codes, `test-syscall`) fail, since qemu-user can't
+follow an `execve` of a foreign binary; register the handler once (as root) to
+fix that, e.g. `echo ':qemu-aarch64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:'"$HOME"'/.local/qemu/qemu-aarch64:F' > /proc/sys/fs/binfmt_misc/register`
+(Debian's `qemu-user-static`/`qemu-user` + `binfmt-support` packages do it for every arch).
+armv7 is `panic = abort`: crates that need unwinding (`test-unwind`) and
+`test-backtrace`'s after-panic checks are skipped there (detected from the
+target spec's `panic-strategy`, not hardcoded).
 
 Manual equivalent:
 
@@ -88,12 +117,13 @@ predates the new target.
 
 To build **real third-party crates** (anything with a `build.rs` or a proc-macro
 dependency — `serde`, `syn`, …), the sysroot also needs **host** std, since build
-scripts and proc-macros compile for the host. Build both targets at once so both
-live in the sysroot (building one target alone drops the other):
+scripts and proc-macros compile for the host. Build all targets in one invocation so
+they all live in the sysroot (building a subset alone drops the others) —
+`build-fork.sh` does exactly this:
 
 ```console
 BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build library --stage 1 \
-  --target x86_64-unknown-linux-gnu,x86_64-unknown-linux-fullrust
+  --target x86_64-unknown-linux-gnu,x86_64-unknown-linux-fullrust,aarch64-unknown-linux-fullrust,i686-unknown-linux-fullrust,armv7-unknown-linux-fullrusteabihf
 ```
 
 To regenerate the overlay after editing the rust tree:
@@ -114,10 +144,15 @@ regenerated patch is exact with
 ## Docker image
 
 A prebuilt image (`ghcr.io/karpeleslab/fullrust`) turns **any** Cargo project
-into a static, libc-free `x86_64-unknown-linux-fullrust` binary with no local
-toolchain setup. It bundles the patched stage1 compiler (the `fullrust` target
-is compiled in) plus the [ecosystem bundle](fullrust-ecosystem/) (getrandom,
-rustix, mio, tokio, socket2).
+into a static, libc-free `x86_64-unknown-linux-fullrust` binary — or an
+`aarch64-unknown-linux-fullrust`, `i686-unknown-linux-fullrust` or
+`armv7-unknown-linux-fullrusteabihf` one — with no local toolchain setup. It
+bundles the patched stage1 compiler (the fullrust targets are compiled in, with
+a std sysroot for each), the [ecosystem bundle](fullrust-ecosystem/)
+(getrandom, rustix, mio, tokio, socket2), and `qemu-aarch64`/`qemu-arm` (from
+Debian's static qemu-user) as cargo's runner for those two targets, so `cargo
+run`/`cargo test` work for every target. `/opt/fullrust/targets` lists the
+targets the image has (older images: x86_64 only and no such file).
 
 The compiler, the default target, the ecosystem `[patch.crates-io]`, and
 `RUSTC_BOOTSTRAP` are baked into the image env + cargo config, so **a plain
@@ -136,8 +171,19 @@ docker run --rm -v "$PWD:/src" -it ghcr.io/karpeleslab/fullrust:latest bash   # 
 
 The first positional arg is a cargo subcommand (`build`/`test`/`run`/…); anything
 else (e.g. `bash`) runs verbatim. `FULLRUST_NO_ECOSYSTEM=1` builds against
-the pristine upstream crates; `CARGO_BUILD_TARGET` overrides the triple. In another
-repo's workflow this is just `uses: KarpelesLab/fullrust@…` (see `action.yml`).
+the pristine upstream crates; `CARGO_BUILD_TARGET` overrides the triple (default
+`x86_64-unknown-linux-fullrust`; a fullrust triple the image lacks is rejected
+with the list it has):
+
+```console
+docker run --rm -v "$PWD:/src" -e CARGO_BUILD_TARGET=aarch64-unknown-linux-fullrust \
+    ghcr.io/karpeleslab/fullrust:latest                     # → target/aarch64-unknown-linux-fullrust/release/
+docker run --rm -v "$PWD:/src" -e CARGO_BUILD_TARGET=armv7-unknown-linux-fullrusteabihf \
+    ghcr.io/karpeleslab/fullrust:latest test                # tests run under the bundled qemu-arm
+```
+
+In another repo's workflow this is just `uses: KarpelesLab/fullrust@…` with an
+optional `target:` input (see `action.yml`).
 
 **2. GitHub `container:` job** — run the whole job inside the image (no
 docker-in-docker; most efficient for a repo's own CI):
@@ -162,13 +208,21 @@ building from source — same idea as `KarpelesLab/decryptd`'s container. This
 splits into two CI workflows (repo root `.github/workflows/`):
 
 - **`fullrust toolchain`** — the slow, rare half: builds the stage1 from source
-  (LLVM + rustc, ~1–2 h) and attaches `fullrust-toolchain-<minor>-x86_64.tar.gz`
-  (stage1 + bootstrap cargo) to a `toolchain-<minor>` release. Run once per Rust
-  version (`docker/package-toolchain.sh` makes the tarball).
+  (LLVM + rustc, ~1–2 h) with std for the host and every fullrust target, gates
+  on `./run-tests.sh <minor> --target all` (x86_64/i686 natively, aarch64/armv7
+  under qemu-user via `binfmt_misc`), and attaches
+  `fullrust-toolchain-<minor>-x86_64.tar.gz` (stage1 with all sysroots +
+  bootstrap cargo; `x86_64` is the host) to a `toolchain-<minor>` release whose
+  body lists the targets. Run once per Rust version
+  (`docker/package-toolchain.sh` makes the tarball). Versus x86_64 alone, the
+  extra targets cost the AArch64 + ARM LLVM backends (~15–25% more on a cold
+  LLVM build, cached after), ~3 more std builds and the qemu test runs —
+  roughly +15–30 min per toolchain build, on the same single runner.
 - **`fullrust image`** — the fast half: `docker/build-push-action` builds the
   Dockerfile (which `curl`s that release asset via `FULLRUST_TOOLCHAIN_URL`) and
   pushes `ghcr.io/<owner>/fullrust:<minor>`,`:latest`. Re-runs on every ecosystem
-  change — a seconds-long repackage, no compiler rebuild.
+  change — a seconds-long repackage, no compiler rebuild. Its `verify` job builds
+  and `cargo run`s a serde probe for every target in `/opt/fullrust/targets`.
 - **`upstream watch`** — daily: when upstream ships a new point release of a
   minor we have an overlay for (e.g. 1.99.1 → 1.99.2), it dispatches
   `fullrust toolchain` for it (which then rebuilds that minor's image); when it
@@ -218,7 +272,9 @@ page-per-mmap allocator on a 32-core box: **~235× faster** single-thread
 threads), and fragmentation overhead cut 1.43× → 1.08×. A debug-assertion-gated
 integrity check rejects double/foreign/use-after-frees at zero release cost.
 
-Implemented `std::sys::pal::fullrust`: `_start`, raw x86-64 syscalls, process
+Implemented `std::sys::pal::fullrust`: `_start`, raw syscalls (the machine
+code — syscall instruction, `_start`, clone trampoline, thread pointer,
+sigreturn — is per architecture in `pal/fullrust/arch/`), process
 exit/abort, `clock_gettime` time, sleep/yield, args (lossy-UTF8), stdio
 read/write, `getrandom`, the **mimalloc-class allocator** above, **threads**
 (`clone(2)` musl-style trampoline + `CLONE_CHILD_CLEARTID` join handshake),
@@ -382,6 +438,10 @@ checkout is gitignored; the overlay of source changes above is what we carry
 forward and re-apply per version (`git apply --reject patches/fullrust-<prev>.patch`,
 fix the rejects, `./regen-overlay.sh <v>`).
 
+Every minor ships x86_64; a minor ships the other fullrust targets once its
+overlay registers them (the release body and `/opt/fullrust/targets` list
+them).
+
 | Rust | overlay | status |
 |------|---------|--------|
 | 1.91 | `patches/fullrust-1.91.patch` | builds + all test crates green |
@@ -457,6 +517,23 @@ tuple returns becoming out-pointers (`frexp`, `modf`, `remquo`, `sincos`). It
 reads that version's own libm, so re-run it when porting (it replaces its own
 block), then `./regen-overlay.sh`. `test-regress` checks the folded `sincos`
 and a sample of the C-ABI functions.
+
+**Architectures (1.100+):** besides x86_64 the overlay has
+`aarch64-unknown-linux-fullrust`, `i686-unknown-linux-fullrust` and
+`armv7-unknown-linux-fullrusteabihf`. Everything machine-specific in the pal is
+in `library/std/src/sys/pal/fullrust/arch/<arch>.rs` (syscall instruction,
+`_start`, the clone trampoline, thread pointer read/install, sigreturn
+trampoline, `si_addr` offset). TLS is variant II on x86 (`%fs`/`%gs`, the TCB
+at the thread pointer; i386 gets its `%gs` GDT slot from `set_thread_area`) and
+variant I on ARM (`tpidr_el0`/`TPIDRURO`, our TCB just below the thread
+pointer). `pal::sysc` hides the rest: on 32-bit targets the portable names map
+to the 64-bit-time / 32-bit-uid syscalls (`CLOCK_GETTIME64`, `FUTEX_TIME64`,
+`MMAP2`, `GETUID32`, …) and helpers split 64-bit offsets into register pairs
+(even-aligned on ARM EABI); AArch64's missing legacy calls go through
+`dup3`/`ppoll`/`clone`/`readlinkat`. `std::os::fullrust::syscall::nr` is each
+architecture's own kernel table, generated by
+`gen-syscall-nr.py /usr/src/linux rust-<minor>`. armv7 is `panic=abort`: 32-bit
+ARM unwinds with EHABI, which the pure-Rust `unwinding` crate lacks.
 
 **Build tip:** a released tag's CI LLVM is usually expired (`download-ci-llvm`
 404s), so LLVM builds from source (~1–2 h). Adjacent versions often share an LLVM

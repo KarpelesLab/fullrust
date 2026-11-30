@@ -121,8 +121,13 @@ fn main() {
     check("process_group(0) -> pgrp == pid", !child_pid.is_empty() && pgrp == child_pid);
 
     // --- CommandExt::uid / gid ---
-    let uid = unsafe { syscall::syscall0(nr::GETUID) }.unwrap() as u32;
-    let gid = unsafe { syscall::syscall0(nr::GETGID) }.unwrap() as u32;
+    // 32-bit targets' plain GETUID/GETGID are the legacy 16-bit-id calls.
+    #[cfg(target_pointer_width = "32")]
+    let (getuid, getgid) = (nr::GETUID32, nr::GETGID32);
+    #[cfg(target_pointer_width = "64")]
+    let (getuid, getgid) = (nr::GETUID, nr::GETGID);
+    let uid = unsafe { syscall::syscall0(getuid) }.unwrap() as u32;
+    let gid = unsafe { syscall::syscall0(getgid) }.unwrap() as u32;
     if uid == 0 {
         let out = Command::new("id").arg("-u").uid(65534).gid(65534).output().unwrap();
         check("uid(65534) as root", out.stdout == b"65534\n");

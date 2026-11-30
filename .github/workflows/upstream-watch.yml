@@ -135,7 +135,7 @@ jobs:
           To port (see toolchain/README.md, "Version matrix"):
           1. \`git clone --depth 1 --branch $minor.0 https://github.com/rust-lang/rust.git toolchain/rust-$minor\` (+ \`git submodule update --init library/backtrace\`)
           2. \`git apply --reject ../patches/fullrust-$newest_ours.patch\` in it and fix the rejects
-          3. add \`bootstrap-$minor.toml\`, build (\`x.py build library --stage 1 --target x86_64-unknown-linux-gnu,x86_64-unknown-linux-fullrust\`), \`./run-tests.sh $minor\`
+          3. add \`bootstrap-$minor.toml\` (from \`bootstrap-$newest_ours.toml\`), build (\`BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build library --stage 1 --target x86_64-unknown-linux-gnu,x86_64-unknown-linux-fullrust,aarch64-unknown-linux-fullrust,i686-unknown-linux-fullrust,armv7-unknown-linux-fullrusteabihf\`), \`./run-tests.sh $minor --target all\` (aarch64/armv7 need qemu-user)
           4. \`./regen-overlay.sh $minor\`; fullrust keeps 10 minors, so \`git rm\` the oldest overlay + bootstrap config
           5. push to master: this workflow then dispatches the first **fullrust toolchain** build
 

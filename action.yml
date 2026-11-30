@@ -1,13 +1,14 @@
 name: "fullrust static build"
-description: "Build a Rust crate into a libc-free, fully-static x86_64-unknown-linux-fullrust binary using the fullrust toolchain image (no libc, no C toolchain)."
+description: "Build a Rust crate into a libc-free, fully-static Linux binary (x86_64, aarch64, i686 or armv7 fullrust target) using the fullrust toolchain image (no libc, no C toolchain)."
 branding:
   icon: package
   color: orange
 
 # Runs the prebuilt fullrust toolchain image against your checked-out crate. The
-# image ships a patched rustc with the built-in `x86_64-unknown-linux-fullrust`
-# target and the ecosystem forks — getrandom, rustix, socket2, mio, tokio —
-# as an auto-applied [patch.crates-io]; your
+# image ships a patched rustc with the built-in fullrust targets (default
+# `x86_64-unknown-linux-fullrust`; pick another with `target:`) and the
+# ecosystem forks — getrandom, rustix, socket2, mio, tokio — as an
+# auto-applied [patch.crates-io]; your
 # Cargo.toml is never modified. Any unmodified crate builds into a static,
 # libc-free binary — no attributes, no fullrust dependency.
 
@@ -18,6 +19,14 @@ inputs:
   args:
     description: "Arguments passed to cargo (e.g. `--release --bin myapp`)."
     default: "--release"
+  target:
+    description: >-
+      Target triple (blank = the image default, x86_64-unknown-linux-fullrust).
+      Also: aarch64-unknown-linux-fullrust, i686-unknown-linux-fullrust,
+      armv7-unknown-linux-fullrusteabihf (panic=abort). The image must ship it
+      (images built before multi-arch support only have x86_64). `run`/`test`
+      on aarch64/armv7 execute under the qemu-user bundled in the image.
+    default: ""
   working-directory:
     description: "Directory containing the crate to build."
     default: "."
@@ -41,10 +50,12 @@ runs:
         FR_COMMAND: ${{ inputs.command }}
         FR_ARGS: ${{ inputs.args }}
         FR_NO_ECO: ${{ inputs.no-ecosystem }}
+        FR_TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
         run=(docker run --rm -v "$PWD":/src -w /src)
         [ "$FR_NO_ECO" = "true" ] && run+=(-e FULLRUST_NO_ECOSYSTEM=1)
+        [ -n "$FR_TARGET" ] && run+=(-e "CARGO_BUILD_TARGET=$FR_TARGET")
         run+=("$FR_IMAGE" "$FR_COMMAND" $FR_ARGS)
         echo "::group::${run[*]}"
         "${run[@]}"
@@ -52,4 +63,4 @@ runs:
         # The container builds as root; return outputs to the runner user so
         # later steps (packaging, upload-artifact) can manage them.
         [ -d target ] && sudo chown -R "$(id -u):$(id -g)" target || true
-        echo "Static binaries under: target/x86_64-unknown-linux-fullrust/"
+        echo "Static binaries under: target/${FR_TARGET:-x86_64-unknown-linux-fullrust}/"

@@ -3,7 +3,9 @@ name: fullrust image
 # Build ghcr.io/<owner>/fullrust and push it. The image just repackages the
 # prebuilt stage1 (a release asset from the `fullrust toolchain` workflow) plus
 # the ecosystem bundle, so this is fast — it runs on every ecosystem change
-# without rebuilding the compiler. Mirrors KarpelesLab/decryptd's Docker workflow
+# without rebuilding the compiler. The asset (and so every image) carries std
+# for all fullrust targets the toolchain was built with; CARGO_BUILD_TARGET
+# picks one (default x86_64). Mirrors KarpelesLab/decryptd's Docker workflow
 # (build-push-action off a release asset).
 #
 # Tags, per Rust minor:
@@ -115,9 +117,13 @@ jobs:
   # real end-to-end check the build-time smoke test can't do (it can't run cargo
   # against the target). Exercises the exact consumer path: `docker run <img>
   # build --release` on a fresh crate, then asserts the output is a static,
-  # libc-free ELF and executes it on the stock runner.
+  # libc-free ELF of the right architecture and executes it — for EVERY target
+  # the image lists in /opt/fullrust/targets (selected with CARGO_BUILD_TARGET,
+  # as the action's `target:` input does). x86_64 also runs on the stock
+  # runner; every target runs via `cargo run` in the image (aarch64/armv7
+  # through the image's bundled qemu-user runner, i686 natively).
   verify:
-    name: verify image builds & runs a fullrust binary (${{ matrix.minor }})
+    name: verify image builds & runs fullrust binaries (${{ matrix.minor }})
     needs: [plan, publish]
     runs-on: ubuntu-latest
     strategy:
@@ -137,7 +143,7 @@ jobs:
           set -euxo pipefail
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
           # The immutable tag, so this checks exactly the image just pushed.
-          minor="${{ matrix.minor }}-${GITHUB_SHA::7}"
+          img="${repo}:${{ matrix.minor }}-${GITHUB_SHA::7}"
           mkdir -p proj/src
           # A serde-derive crate on purpose: serde_derive is a PROC-MACRO and
           # serde/serde_json have BUILD SCRIPTS — both compile for the HOST, so
@@ -146,19 +152,37 @@ jobs:
           printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[[bin]]\nname = "probe"\npath = "src/main.rs"\n' > proj/Cargo.toml
           printf 'use serde::Serialize;\n#[derive(Serialize)]\nstruct P { msg: &%sstatic str }\nfn main() { println!("{}", serde_json::to_string(&P { msg: "hello from fullrust" }).unwrap()); }\n' "'" > proj/src/main.rs
 
-          # Build exactly as a consumer would (the composite action's docker-run path).
-          docker run --rm -v "$PWD/proj:/src" "${repo}:${minor}" build --release
-
-          bin="proj/target/x86_64-unknown-linux-fullrust/release/probe"
-          test -f "$bin"
-          file "$bin"
-          file "$bin" | grep -q 'statically linked'
-          # A libc-free static binary must declare no dynamic dependencies.
-          if readelf -d "$bin" 2>/dev/null | grep -qi NEEDED; then
-            echo "::error::binary has dynamic NEEDED deps — not libc-free"; readelf -d "$bin" | grep NEEDED; exit 1
-          fi
+          targets="$(docker run --rm "$img" cat /opt/fullrust/targets)"
+          echo "image targets: $targets"
+          grep -qx x86_64-unknown-linux-fullrust <<<"$targets"
+          for t in $targets; do
+            echo "::group::$t"
+            case "$t" in
+              x86_64-*) machine="X86-64" ;;
+              i?86-*)   machine="Intel 80386" ;;
+              aarch64-*) machine="AArch64" ;;
+              arm*)     machine="ARM" ;;
+              *) echo "::error::unknown target $t"; exit 1 ;;
+            esac
+            # Build exactly as a consumer would (the composite action's docker-run path).
+            docker run --rm -v "$PWD/proj:/src" -e "CARGO_BUILD_TARGET=$t" "$img" build --release
+            bin="proj/target/$t/release/probe"
+            test -f "$bin"
+            file "$bin"
+            file "$bin" | grep -q 'statically linked'
+            readelf -h "$bin" | grep -E '^ *Machine:' | grep -qF "$machine" \
+              || { echo "::error::$t: not a $machine ELF"; exit 1; }
+            # A libc-free static binary must declare no dynamic dependencies.
+            if readelf -d "$bin" 2>/dev/null | grep -qi NEEDED; then
+              echo "::error::$t: binary has dynamic NEEDED deps — not libc-free"; readelf -d "$bin" | grep NEEDED; exit 1
+            fi
+            # Run it through the image (`cargo run` → the per-target runner).
+            out="$(docker run --rm -v "$PWD/proj:/src" -e "CARGO_BUILD_TARGET=$t" "$img" run --release -q)"
+            echo "$t ran → $out"
+            [ "$out" = '{"msg":"hello from fullrust"}' ]
+            echo "::endgroup::"
+          done
           # It's a self-contained static ELF making raw syscalls — runs on a stock host.
-          out="$(./"$bin")"
-          echo "ran fullrust binary → $out"
+          out="$(./proj/target/x86_64-unknown-linux-fullrust/release/probe)"
           [ "$out" = '{"msg":"hello from fullrust"}' ]
-          echo "OK: image compiles a proc-macro crate into a static, libc-free fullrust binary that runs"
+          echo "OK: image compiles a proc-macro crate into static, libc-free fullrust binaries that run ($targets)"

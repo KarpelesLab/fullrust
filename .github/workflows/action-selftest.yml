@@ -6,7 +6,10 @@ name: action selftest
 #   1. the composite action  `uses: KarpelesLab/fullrust`  (here `uses: ./`),
 #      tested against both the oldest (1.91) and newest (1.100) published images;
 #   2. a `container:` job running a raw `cargo build` (the baked env makes it a
-#      fullrust build — this is the "identical build both ways" guarantee).
+#      fullrust build — this is the "identical build both ways" guarantee);
+#   3. the action's `target:` input for the non-default fullrust targets
+#      (aarch64, i686, armv7) against :latest, run on the host under
+#      qemu-user (i686 natively).
 # Each asserts the output is a statically-linked, NEEDED-free ELF that runs.
 
 on:
@@ -120,6 +123,88 @@ jobs:
           out="$(./"$bin")"
           echo "ran → $out"
           case "$out" in "ecosystem ok:"*) ;; *) exit 1 ;; esac
+
+  # The other fullrust targets through `target:`. Images built before the
+  # multi-arch toolchain don't ship them (no /opt/fullrust/targets): then the
+  # job warns and skips instead of failing, so this goes green on its own once
+  # the :latest image has them.
+  cross-target:
+    name: composite action, ${{ matrix.target }} (:latest)
+    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-unknown-linux-fullrust,     machine: "AArch64" }
+          - { target: i686-unknown-linux-fullrust,        machine: "Intel 80386" }
+          - { target: armv7-unknown-linux-fullrusteabihf, machine: "ARM" }
+    env:
+      IMAGE: ghcr.io/karpeleslab/fullrust:latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Does the image ship ${{ matrix.target }}?
+        id: has
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if docker run --rm "$IMAGE" cat /opt/fullrust/targets 2>/dev/null | grep -qxF "$TARGET"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::$IMAGE has no $TARGET std yet; skipping"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create a real proc-macro crate
+        if: steps.has.outputs.ok == 'true'
+        run: |
+          mkdir -p probe/src
+          printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2021"\n\n[[bin]]\nname = "probe"\npath = "src/main.rs"\n\n[dependencies]\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[workspace]\n' > probe/Cargo.toml
+          printf 'use serde::Serialize;\n#[derive(Serialize)]\nstruct P { msg: &%sstatic str }\nfn main() { println!("{}", serde_json::to_string(&P { msg: "built by the fullrust action" }).unwrap()); }\n' "'" > probe/src/main.rs
+
+      - name: Build via the composite action (target ${{ matrix.target }})
+        if: steps.has.outputs.ok == 'true'
+        uses: ./
+        with:
+          working-directory: probe
+          image: ${{ env.IMAGE }}
+          target: ${{ matrix.target }}
+          args: --release
+
+      - name: Install qemu-user (binfmt_misc)
+        if: steps.has.outputs.ok == 'true' && !startsWith(matrix.target, 'i686-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support
+
+      - name: Assert static, libc-free, right arch, and runs
+        if: steps.has.outputs.ok == 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euxo pipefail
+          bin="probe/target/$TARGET/release/probe"
+          test -f "$bin"
+          file "$bin" | grep -q 'statically linked'
+          readelf -h "$bin" | grep -E '^ *Machine:' | grep -qF "$MACHINE" || { echo "::error::not a $MACHINE ELF"; exit 1; }
+          if readelf -l "$bin" | grep -qi interp; then echo "::error::dynamic (has PT_INTERP)"; exit 1; fi
+          if readelf -d "$bin" 2>/dev/null | grep -qi needed; then echo "::error::has NEEDED deps"; exit 1; fi
+          # i686 runs natively; aarch64/armv7 through the binfmt_misc qemu handler.
+          out="$(./"$bin")"
+          echo "ran → $out"
+          [ "$out" = '{"msg":"built by the fullrust action"}' ]
+
+      - name: cargo run through the image's bundled runner
+        if: steps.has.outputs.ok == 'true'
+        uses: ./
+        with:
+          working-directory: probe
+          image: ${{ env.IMAGE }}
+          target: ${{ matrix.target }}
+          command: run
+          args: --release
 
   container-job:
     name: container job (raw cargo build in :latest)

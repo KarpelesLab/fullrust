@@ -8,6 +8,14 @@ run-name: fullrust toolchain ${{ inputs.minor }} ${{ inputs.version }} ${{ input
 # the fast `fullrust image` workflow packages the asset into a container. Run it
 # once per Rust version. Analogous to decryptd's Release workflow producing the
 # binary that its Docker workflow then ships.
+#
+# One runner builds the host std plus std for EVERY fullrust target the minor's
+# overlay registers (x86_64, aarch64, i686, armv7 once ported) in a single
+# `x.py build library`, and the gate tests each target: x86_64 and i686
+# natively, aarch64 and armv7 under qemu-user (binfmt_misc). Versus x86_64
+# alone this adds the AArch64 + ARM LLVM backends (a one-time ~15–25% on a
+# cold LLVM build; cached after), ~3 more std builds (~5–10 min) and the
+# extra test runs (~5 min, qemu included).
 
 on:
   workflow_dispatch:
@@ -90,7 +98,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3 cmake ninja-build clang git build-essential
+            python3 cmake ninja-build clang git build-essential \
+            qemu-user-static binfmt-support
+          # The gate runs aarch64/armv7 test binaries directly through
+          # binfmt_misc (not an explicit qemu prefix), so tests that exec
+          # themselves work too. Make sure the handlers are registered.
+          for a in aarch64 arm; do
+            if ! grep -qx enabled "/proc/sys/fs/binfmt_misc/qemu-$a" 2>/dev/null; then
+              sudo systemctl restart systemd-binfmt || sudo update-binfmts --enable "qemu-$a" || true
+            fi
+            grep -qx enabled "/proc/sys/fs/binfmt_misc/qemu-$a" \
+              || { echo "::error::qemu-$a binfmt_misc handler not registered"; exit 1; }
+          done
 
       # Restore/save split (not `actions/cache`) so the build is cached as soon
       # as it succeeds — even if the test step below then fails, a re-run after
@@ -118,10 +137,18 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       # Gate publishing on the built toolchain actually producing working
-      # binaries: build + run the core test crates on this (Linux) runner.
-      - name: Run test crates
+      # binaries: build + run the core test crates for every fullrust target
+      # std was built for (unwind-only crates are skipped on panic=abort armv7).
+      - name: Run test crates (every target)
+        id: tests
         working-directory: toolchain
-        run: ./run-tests.sh "${{ inputs.minor }}"
+        run: |
+          set -euo pipefail
+          . ./targets.sh
+          targets="$(fr_sysroot_targets "rust-${{ inputs.minor }}/build/x86_64-unknown-linux-gnu/stage1" | paste -sd' ')"
+          echo "fullrust targets built: $targets"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          ./run-tests.sh "${{ inputs.minor }}" --target all
 
       - name: Package stage1 + cargo
         if: inputs.publish
@@ -136,10 +163,11 @@ jobs:
           name: fullrust toolchain ${{ inputs.minor }}
           files: fullrust-toolchain-${{ inputs.minor }}-x86_64.tar.gz
           body: |
-            Prebuilt fullrust stage1 toolchain (rustc with the built-in
-            `x86_64-unknown-linux-fullrust` target + host & fullrust sysroots +
-            rust-lld) and the bootstrap cargo, for Rust ${{ steps.ver.outputs.version }}
+            Prebuilt fullrust stage1 toolchain (x86_64 Linux host rustc with
+            the built-in fullrust targets, the host sysroot + a fullrust sysroot
+            per target, rust-lld) and the bootstrap cargo, for Rust ${{ steps.ver.outputs.version }}
             (overlay ${{ steps.ver.outputs.overlay }}).
+            Targets: ${{ steps.tests.outputs.targets }}.
             Consumed by the `fullrust image` workflow to build
             `ghcr.io/${{ github.repository_owner }}/fullrust`.
 

@@ -24,7 +24,7 @@ PATCH="$HERE/patches/fullrust-$MINOR.patch"
 # Keep this candidate list in sync with build-fork.sh.
 SUBMODULES=()
 for sm in library/backtrace library/stdarch; do
-  if grep -qE "^[[:space:]]*path = $sm[[:space:]]*\$" "$RUST/.gitmodules" 2>/dev/null; then
+  if grep -qE "^[[:space:]]*path = ${sm}[[:space:]]*\$" "$RUST/.gitmodules" 2>/dev/null; then
     SUBMODULES+=("$sm")
   fi
 done
