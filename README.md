@@ -191,7 +191,11 @@ turned `std::process::exit(N)` into an abort, and before the libm fix every
 version failed to link code that LLVM turns into a `sincos` call (`x.sin_cos()`,
 or `sin(x)` and `cos(x)` together). Both are fixed, and the toolchain CI gates
 publishing on regression tests for them (`test-regress`) and on the
-`os::unix`/`os::linux` suite (`test-osunix`).
+`os::unix`/`os::linux` suite (`test-osunix`). Builds before the fix for issue #6
+never unmapped the stack and TLS block of a thread that wasn't joined (a
+dropped `JoinHandle`, every `thread::scope` thread), so a long-running process
+that keeps spawning such threads eventually fails with `ENOMEM`;
+`test-threadleak` now gates that too.
 
 They're public — no login to pull. Pin one via the action's `image:` input, the
 `container:` image, or the `docker run` tag. The action defaults to `:latest`

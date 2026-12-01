@@ -36,7 +36,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$MINOR" ]] || { usage >&2; exit 2; }
-[[ ${#CRATES[@]} -gt 0 ]] || CRATES=(test-hello test-process test-syscall test-osextra test-osunix)
+[[ ${#CRATES[@]} -gt 0 ]] || CRATES=(test-hello test-process test-syscall test-osextra test-osunix test-threadleak)
 # Crates that need panic=unwind (catch_unwind, Drop during unwinding).
 UNWIND_CRATES=" test-unwind "
 

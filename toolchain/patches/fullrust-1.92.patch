@@ -13747,10 +13747,10 @@ index e8a9dc884..e99b3d272 100644
          all(target_arch = "wasm32", target_feature = "atomics"),
 diff --git a/library/std/src/sys/thread/fullrust.rs b/library/std/src/sys/thread/fullrust.rs
 new file mode 100644
-index 000000000..17abd29bc
+index 000000000..35ffbfb1b
 --- /dev/null
 +++ b/library/std/src/sys/thread/fullrust.rs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,346 @@
 +//! Native threads for the `fullrust` target.
 +//!
 +//! In Rust 1.91 the per-OS `Thread` implementation moved out of the platform
@@ -13764,7 +13764,8 @@ index 000000000..17abd29bc
 +use crate::ffi::{CStr, CString};
 +use crate::io;
 +use crate::num::NonZero;
-+use crate::sync::Arc;
++use crate::mem::ManuallyDrop;
++use crate::sync::Mutex;
 +use crate::sync::atomic::{AtomicU32, Ordering};
 +// The fullrust pal module is private; its items are re-exported through
 +// `crate::sys::*` (`sys::mod` does `pub use pal::*`), so reach the low-level
@@ -13812,7 +13813,10 @@ index 000000000..17abd29bc
 +}
 +
 +pub struct Thread {
-+    inner: Arc<Inner>,
++    /// Owned by the handle (and, once the handle is dropped, by the reaper
++    /// list) until the kernel has cleared `ctid`: the kernel writes that word
++    /// after the thread is gone, so it must outlive the thread.
++    inner: ManuallyDrop<Box<Inner>>,
 +    stack_base: *mut u8,
 +    stack_size: usize,
 +    /// The thread's native-TLS mapping (thread-pointer block), freed alongside the stack
@@ -13830,12 +13834,12 @@ index 000000000..17abd29bc
 +unsafe impl Send for Thread {}
 +unsafe impl Sync for Thread {}
 +
-+type Payload = (Box<dyn FnOnce()>, Arc<Inner>, (usize, usize), Option<CString>);
++type Payload = (Box<dyn FnOnce()>, (usize, usize), Option<CString>);
 +
 +extern "C" fn thread_start(arg: *mut u8) -> ! {
 +    // SAFETY: `arg` is the `Payload` box leaked in `Thread::new`.
 +    let payload = unsafe { Box::from_raw(arg as *mut Payload) };
-+    let (f, inner, guard, name) = *payload;
++    let (f, guard, name) = *payload;
 +    // Set the OS thread name (prctl operates on the calling thread, so it must
 +    // happen here in the child, before the closure runs).
 +    if let Some(name) = &name {
@@ -13860,10 +13864,9 @@ index 000000000..17abd29bc
 +    unsafe {
 +        heap::thread_exit();
 +    }
-+    // Keep `Inner` (and thus the `ctid` word) alive past our exit: the kernel
-+    // writes 0 to it *after* this thread is gone. The joiner owns the other Arc
-+    // ref and frees `Inner` once it has observed the clear.
-+    core::mem::forget(inner);
++    // The `ctid` word is owned by the `Thread` handle (or the reaper list once
++    // the handle is dropped), which frees it, with our stack and TLS block, only
++    // after the kernel has cleared it.
 +    unsafe { exit_thread() }
 +}
 +
@@ -13884,11 +13887,14 @@ index 000000000..17abd29bc
 +        p: Box<dyn FnOnce()>,
 +    ) -> io::Result<Thread> {
 +        // ctid starts nonzero; the kernel clears it on thread exit.
-+        let inner = Arc::new(Inner { ctid: AtomicU32::new(1) });
++        let inner = ManuallyDrop::new(Box::new(Inner { ctid: AtomicU32::new(1) }));
++        // Free the stacks of exited threads whose handles were dropped.
++        reap();
 +
 +        let size = stack.max(DEFAULT_MIN_STACK_SIZE);
 +        let base = mmap_stack(size);
 +        if base.is_null() {
++            drop(ManuallyDrop::into_inner(inner));
 +            return Err(io::Error::from_raw_os_error(12)); // ENOMEM
 +        }
 +        // Guard the low page of the stack so an overflow faults into the
@@ -13897,7 +13903,7 @@ index 000000000..17abd29bc
 +
 +        // Own the name (kernel truncates to 16 bytes); the child sets it.
 +        let cname = name.and_then(|n| CString::new(n).ok());
-+        let payload: Box<Payload> = Box::new((p, inner.clone(), guard, cname));
++        let payload: Box<Payload> = Box::new((p, guard, cname));
 +        let arg = Box::into_raw(payload) as *mut u8;
 +
 +        // Build the child's native-TLS block (TLS data + TCB) here in the
@@ -13905,6 +13911,7 @@ index 000000000..17abd29bc
 +        // kernel installs the thread pointer before the child's first instruction runs.
 +        let (tp, tls_base, tls_size) = tls::build_thread_block();
 +        if tp == 0 {
++            drop(ManuallyDrop::into_inner(inner));
 +            drop(unsafe { Box::from_raw(arg as *mut Payload) });
 +            unsafe {
 +                munmap(base as usize, size);
@@ -13926,6 +13933,7 @@ index 000000000..17abd29bc
 +            __fullrust_clone(thread_start, stack_top, flags, arg, ctid, tls)
 +        });
 +        if r <= 0 {
++            drop(ManuallyDrop::into_inner(inner));
 +            drop(unsafe { Box::from_raw(arg as *mut Payload) });
 +            unsafe {
 +                munmap(base as usize, size);
@@ -13945,12 +13953,10 @@ index 000000000..17abd29bc
 +    }
 +
 +    /// `JoinHandleExt::into_pthread_t`: give up the handle without joining
-+    /// (the thread becomes detached; its stack is not reclaimed), returning
-+    /// the kernel tid.
++    /// (the thread becomes detached; its stack is reclaimed after it exits, as
++    /// for a dropped handle), returning the kernel tid.
 +    pub fn into_id(self) -> usize {
-+        let tid = self.tid as usize;
-+        crate::mem::forget(self);
-+        tid
++        self.tid as usize
 +    }
 +
 +    pub fn join(self) {
@@ -13970,14 +13976,82 @@ index 000000000..17abd29bc
 +                sysc::syscall6(sysc::FUTEX, ptr, FUTEX_WAIT, v as usize, 0, 0, 0);
 +            }
 +        }
-+        // Safe now: the thread is no longer executing on its stack, and the
-+        // kernel has finished writing the TLS exit handshake, so its TLS block
-+        // is dead too. Free both.
++        // `ctid` is 0 now, so dropping the handle frees the stack, TLS block
++        // and `Inner` right away.
++    }
++}
++
++impl Drop for Thread {
++    /// Runs for a joined thread and for every handle given up without a join:
++    /// a dropped `JoinHandle`, a dropped `ScopedJoinHandle` (`thread::scope`
++    /// waits on a counter, not on the native handle), and `into_pthread_t`.
++    /// A thread that has already exited is freed here; otherwise its memory is
++    /// parked on the reaper list until the kernel reports it gone.
++    fn drop(&mut self) {
++        // SAFETY: `inner` is taken exactly once, here.
++        let zombie = Zombie {
++            inner: unsafe { ManuallyDrop::take(&mut self.inner) },
++            stack_base: self.stack_base,
++            stack_size: self.stack_size,
++            tls_base: self.tls_base,
++            tls_size: self.tls_size,
++        };
++        if zombie.exited() {
++            unsafe { zombie.free() };
++        } else {
++            lock_zombies().push(zombie);
++        }
++        reap();
++    }
++}
++
++/// The memory of a thread whose handle is gone but which may still be running.
++struct Zombie {
++    inner: Box<Inner>,
++    stack_base: *mut u8,
++    stack_size: usize,
++    tls_base: *mut u8,
++    tls_size: usize,
++}
++
++// The pointers are only used (munmap) after the kernel reports the thread gone.
++unsafe impl Send for Zombie {}
++
++impl Zombie {
++    /// The kernel has cleared the child-tid word: the thread no longer runs on
++    /// its stack, and the kernel is done writing to `inner`.
++    fn exited(&self) -> bool {
++        self.inner.ctid.load(Ordering::Acquire) == 0
++    }
++
++    /// Safety: `self.exited()` must be true.
++    unsafe fn free(self) {
 +        unsafe {
-+            munmap(self.stack_base as usize, self.stack_size);
++            munmap(self.stack_base.expose_provenance(), self.stack_size);
 +            if !self.tls_base.is_null() {
-+                munmap(self.tls_base as usize, self.tls_size);
++                munmap(self.tls_base.expose_provenance(), self.tls_size);
 +            }
++        }
++    }
++}
++
++static ZOMBIES: Mutex<Vec<Zombie>> = Mutex::new(Vec::new());
++
++fn lock_zombies() -> crate::sync::MutexGuard<'static, Vec<Zombie>> {
++    ZOMBIES.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Free every parked thread that has exited since it was parked. Called on
++/// each spawn and each handle drop, so the parked set stays bounded by the
++/// number of handle-less threads still running.
++fn reap() {
++    let mut zombies = lock_zombies();
++    let mut i = 0;
++    while i < zombies.len() {
++        if zombies[i].exited() {
++            unsafe { zombies.swap_remove(i).free() };
++        } else {
++            i += 1;
 +        }
 +    }
 +}
