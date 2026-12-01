@@ -5379,10 +5379,10 @@ index f2f1d1c7f..4b6b985e6 100644
          target_os = "wasi",
 diff --git a/library/std/src/sys/args/fullrust.rs b/library/std/src/sys/args/fullrust.rs
 new file mode 100644
-index 000000000..9cd28fb56
+index 000000000..032e9a9b8
 --- /dev/null
 +++ b/library/std/src/sys/args/fullrust.rs
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +//! Command-line arguments for the fullrust target.
 +//!
 +//! `argc`/`argv` are captured once at startup (by `pal::fullrust::common::init`,
@@ -5390,7 +5390,7 @@ index 000000000..9cd28fb56
 +//! purestd treats non-Unicode args on a best-effort basis.
 +
 +pub use super::common::Args;
-+use crate::ffi::{CStr, OsString};
++use crate::ffi::CStr;
 +use crate::ptr;
 +use crate::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
 +
@@ -5417,7 +5417,8 @@ index 000000000..9cd28fb56
 +        }
 +        // SAFETY: argv entries are valid NUL-terminated C strings.
 +        let bytes = unsafe { CStr::from_ptr(ptr.cast()).to_bytes() };
-+        vec.push(OsString::from(String::from_utf8_lossy(bytes).into_owned()));
++        // Raw bytes: `OsStr` is the byte encoding here, so non-UTF-8 args survive.
++        vec.push(crate::sys::pal::os::os_string_from_bytes(bytes));
 +    }
 +    Args::new(vec)
 +}
@@ -5446,10 +5447,10 @@ index 5424d40a1..83692fdc4 100644
          target_os = "hermit",
 diff --git a/library/std/src/sys/env/fullrust.rs b/library/std/src/sys/env/fullrust.rs
 new file mode 100644
-index 000000000..4d663e036
+index 000000000..2f0531f6e
 --- /dev/null
 +++ b/library/std/src/sys/env/fullrust.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,99 @@
 +//! Environment variables for the fullrust target.
 +//!
 +//! There is no libc `environ`/`setenv`, so we own the environment: a map seeded
@@ -5515,9 +5516,10 @@ index 000000000..4d663e036
 +        return None;
 +    }
 +    let eq = input[1..].iter().position(|&b| b == b'=').map(|p| p + 1)?;
-+    let key = String::from_utf8_lossy(&input[..eq]).into_owned();
-+    let val = String::from_utf8_lossy(&input[eq + 1..]).into_owned();
-+    Some((OsString::from(key), OsString::from(val)))
++    // Raw bytes, not UTF-8: non-UTF-8 values must reach children unchanged.
++    let key = crate::sys::pal::os::os_string_from_bytes(&input[..eq]);
++    let val = crate::sys::pal::os::os_string_from_bytes(&input[eq + 1..]);
++    Some((key, val))
 +}
 +
 +pub fn env() -> Env {
@@ -5530,6 +5532,16 @@ index 000000000..4d663e036
 +}
 +
 +pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
++    // Same contract as libc `setenv` behind `run_with_cstr` on unix: an empty
++    // key or one containing `=` is EINVAL, and neither part may contain NUL
++    // (it could never be passed to a child's environment).
++    let (kb, vb) = (k.as_encoded_bytes(), v.as_encoded_bytes());
++    if kb.is_empty() || kb.contains(&b'=') {
++        return Err(io::Error::from_raw_os_error(22));
++    }
++    if kb.contains(&0) || vb.contains(&0) {
++        return Err(io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data"));
++    }
 +    with_env(|m| m.insert(k.to_owned(), v.to_owned()));
 +    Ok(())
 +}
@@ -5593,10 +5605,10 @@ index 02d61a62f..fed0d3ba9 100644
  }
 diff --git a/library/std/src/sys/fs/fullrust.rs b/library/std/src/sys/fs/fullrust.rs
 new file mode 100644
-index 000000000..f3eefe8c4
+index 000000000..9b5ff5bd8
 --- /dev/null
 +++ b/library/std/src/sys/fs/fullrust.rs
-@@ -0,0 +1,1071 @@
+@@ -0,0 +1,1202 @@
 +//! Filesystem for the fullrust target, on raw Linux syscalls (no libc).
 +//!
 +//! `File` is a thin owner of a raw kernel fd. Metadata comes from `statx(2)`
@@ -5607,7 +5619,7 @@ index 000000000..f3eefe8c4
 +
 +#![allow(dead_code)]
 +
-+pub use super::common::{Dir, copy, exists, remove_dir_all};
++pub use super::common::{Dir, exists};
 +use crate::ffi::{CStr, OsStr, OsString};
 +use crate::fmt;
 +use crate::fs::TryLockError;
@@ -6106,7 +6118,8 @@ index 000000000..f3eefe8c4
 +    }
 +
 +    pub fn perm(&self) -> FilePermissions {
-+        FilePermissions { mode: (self.stat.st_mode & 0o7777) as u16 }
++        // Full st_mode (type bits included), as `PermissionsExt::mode` is on unix.
++        FilePermissions { mode: self.stat.st_mode as u16 }
 +    }
 +
 +    pub fn file_type(&self) -> FileType {
@@ -6215,10 +6228,7 @@ index 000000000..f3eefe8c4
 +/// for the fields the caller left unset.
 +fn to_timespec(t: Option<SystemTime>) -> [i64; 2] {
 +    match t {
-+        Some(st) => {
-+            let d = st.sub_time(&crate::sys::time::UNIX_EPOCH).unwrap_or_default();
-+            [d.as_secs() as i64, d.subsec_nanos() as i64]
-+        }
++        Some(st) => st.to_timespec(),
 +        None => [0, UTIME_OMIT],
 +    }
 +}
@@ -6598,6 +6608,132 @@ index 000000000..f3eefe8c4
 +    do_statx(AT_FDCWD, &c, AT_SYMLINK_NOFOLLOW)
 +}
 +
++// ---------------------------------------------------------------------------
++// copy / remove_dir_all (as the unix backend: no path-based races)
++// ---------------------------------------------------------------------------
++
++/// `fs::copy`, as on unix: the destination is created with the source's mode
++/// (so a private file is never briefly readable by others), and permissions
++/// are re-applied only to a regular file (copying to `/dev/null` or a FIFO
++/// must not chmod it, and must not fail with EPERM).
++pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    use crate::os::unix::fs::{OpenOptionsExt, PermissionsExt};
++    let mut reader = crate::fs::File::open(from)?;
++    let metadata = reader.metadata()?;
++    if !metadata.is_file() {
++        return Err(super::common::NOT_FILE_ERROR);
++    }
++    let perm = metadata.permissions();
++    let mut writer = crate::fs::OpenOptions::new()
++        .write(true)
++        .create(true)
++        .truncate(true)
++        .mode(perm.mode())
++        .open(to)?;
++    if writer.metadata()?.is_file() {
++        writer.set_permissions(perm)?;
++    }
++    io::copy(&mut reader, &mut writer)
++}
++
++const ENOENT: i32 = 2;
++const ENOTDIR: i32 = 20;
++const EISDIR: i32 = 21;
++const ELOOP: i32 = 40;
++
++/// Open `name` in directory `dirfd` as a directory, refusing to follow a
++/// symlink (ELOOP) or open a non-directory (ENOTDIR).
++fn open_dir_nofollow(dirfd: usize, name: &CStr) -> io::Result<File> {
++    let fd = cvt(unsafe {
++        sysc::syscall4(
++            sysc::OPENAT,
++            dirfd,
++            name.as_ptr().expose_provenance(),
++            (O_RDONLY | O_DIRECTORY | sysc::O_NOFOLLOW | O_CLOEXEC) as usize,
++            0,
++        )
++    })? as i32;
++    Ok(unsafe { File::from_raw_fd(fd) })
++}
++
++fn unlinkat(dirfd: usize, name: &CStr, flags: usize) -> io::Result<()> {
++    cvt(unsafe { sysc::syscall3(sysc::UNLINKAT, dirfd, name.as_ptr().expose_provenance(), flags) }).map(drop)
++}
++
++fn ignore_enoent(r: io::Result<()>) -> io::Result<()> {
++    match r {
++        Err(e) if e.raw_os_error() == Some(ENOENT) => Ok(()),
++        r => r,
++    }
++}
++
++/// Remove `name` (in directory `parent`) and, if it is a real directory,
++/// everything below it. Every step is relative to an open directory fd, so a
++/// directory swapped for a symlink mid-way is unlinked, never followed
++/// (CVE-2022-21658), and path length is never an issue.
++fn remove_dir_all_at(parent: usize, name: &CStr) -> io::Result<()> {
++    let dir = match open_dir_nofollow(parent, name) {
++        Ok(dir) => dir,
++        // A symlink or a non-directory: remove the entry itself.
++        Err(e) if matches!(e.raw_os_error(), Some(ELOOP) | Some(ENOTDIR)) => {
++            return ignore_enoent(unlinkat(parent, name, 0));
++        }
++        Err(e) if e.raw_os_error() == Some(ENOENT) => return Ok(()),
++        Err(e) => return Err(e),
++    };
++    let dirfd = dir.as_raw_fd() as usize;
++    // Read the whole listing first, then unlink, so removals don't disturb
++    // the getdents64 offsets.
++    let mut listing = Vec::new();
++    let mut buf = [0u8; 4096];
++    loop {
++        let n = cvt(unsafe {
++            sysc::syscall3(sysc::GETDENTS64, dirfd, buf.as_mut_ptr().expose_provenance(), buf.len())
++        })?;
++        if n == 0 {
++            break;
++        }
++        listing.extend_from_slice(&buf[..n]);
++    }
++    let mut off = 0;
++    while off < listing.len() {
++        let reclen = rd_u16(&listing, off + 16) as usize;
++        let d_type = listing[off + 18];
++        let entry = &listing[off + 19..off + reclen];
++        off += reclen;
++        let Ok(child) = CStr::from_bytes_until_nul(entry) else { continue };
++        let bytes = child.to_bytes();
++        if bytes == b"." || bytes == b".." {
++            continue;
++        }
++        match d_type {
++            DT_DIR | DT_UNKNOWN => remove_dir_all_at(dirfd, child)?,
++            _ => match unlinkat(dirfd, child, 0) {
++                // d_type was stale: it is a directory now.
++                Err(e) if e.raw_os_error() == Some(EISDIR) => remove_dir_all_at(dirfd, child)?,
++                r => ignore_enoent(r)?,
++            },
++        }
++    }
++    drop(dir);
++    ignore_enoent(unlinkat(parent, name, AT_REMOVEDIR))
++}
++
++pub fn remove_dir_all(path: &Path) -> io::Result<()> {
++    // Like unix: a symlink at the top is removed, not followed; anything that
++    // is not a directory is an error (NotADirectory), as `fs::remove_dir_all`
++    // documents.
++    let attr = lstat(path)?;
++    if attr.file_type().is_symlink() {
++        return unlink(path);
++    }
++    if !attr.file_type().is_dir() {
++        return Err(io::Error::from_raw_os_error(ENOTDIR));
++    }
++    let c = os::cstr(path)?;
++    remove_dir_all_at(AT_FDCWD, &c)
++}
++
 +pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 +    // No `realpath(3)` without libc: open the path with `O_PATH` and read back
 +    // the kernel's canonical name via `/proc/self/fd/<n>`.
@@ -6615,7 +6751,14 @@ index 000000000..f3eefe8c4
 +    let proc = PathBuf::from(format!("/proc/self/fd/{fd}"));
 +    let real = readlink(&proc);
 +    drop(guard);
-+    real
++    // A pipe, socket or anonymous inode reads back as e.g. `pipe:[1234]`,
++    // which `realpath(3)` reports as ENOENT; so do we.
++    match real {
++        Ok(p) if !p.as_os_str().as_encoded_bytes().starts_with(b"/") => {
++            Err(io::Error::from_raw_os_error(2))
++        }
++        r => r,
++    }
 +}
 +
 +// ---------------------------------------------------------------------------
@@ -6855,10 +6998,10 @@ index b3587ab63..dc61a8b8d 100644
              pub use unsupported::*;
 diff --git a/library/std/src/sys/net/connection/fullrust.rs b/library/std/src/sys/net/connection/fullrust.rs
 new file mode 100644
-index 000000000..8b39974aa
+index 000000000..343e024b4
 --- /dev/null
 +++ b/library/std/src/sys/net/connection/fullrust.rs
-@@ -0,0 +1,1215 @@
+@@ -0,0 +1,1687 @@
 +//! TCP/UDP sockets and DNS for the fullrust target, on raw Linux syscalls.
 +//!
 +//! A single `Socket` (an owned [`FileDesc`]) backs `TcpStream`, `TcpListener`,
@@ -6866,8 +7009,8 @@ index 000000000..8b39974aa
 +//! interface. Addresses are marshalled to/from raw `sockaddr_in`/`sockaddr_in6`
 +//! bytes. Single-buffer sends use `MSG_NOSIGNAL` so a write to a closed peer
 +//! yields `EPIPE` rather than a signal, matching unix std. Name resolution is a
-+//! self-contained DNS client (`/etc/hosts` + `/etc/resolv.conf` + UDP queries),
-+//! since there is no libc `getaddrinfo`.
++//! self-contained DNS stub resolver (`/etc/hosts`, `/etc/resolv.conf`, UDP
++//! with TCP fallback), since there is no libc `getaddrinfo`.
 +
 +use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 +use crate::net::{
@@ -6880,7 +7023,7 @@ index 000000000..8b39974aa
 +use crate::sys::pal::libc;
 +use crate::ffi::c_int;
 +use crate::sys::{AsInner, FromInner, IntoInner};
-+use crate::time::Duration;
++use crate::time::{Duration, Instant};
 +use crate::{fmt, mem};
 +
 +// Address families / socket types / protocols.
@@ -7931,23 +8074,8 @@ index 000000000..8b39974aa
 +            return Ok(addrs);
 +        }
 +    }
-+
-+    let mut addrs = Vec::new();
-+    if let Some(server) = resolv_conf_nameserver() {
-+        // Prefer IPv4 (A) but include IPv6 (AAAA) when present.
-+        for &qtype in &[1u16, 28u16] {
-+            if let Ok(ips) = dns_query(&server, host, qtype) {
-+                for ip in ips {
-+                    addrs.push(SocketAddr::new(ip, port));
-+                }
-+            }
-+        }
-+    }
-+    if addrs.is_empty() {
-+        Err(io::const_error!(io::ErrorKind::Uncategorized, "failed to resolve host"))
-+    } else {
-+        Ok(addrs)
-+    }
++    let ips = dns_lookup(host)?;
++    Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
 +}
 +
 +/// Scan `/etc/hosts` for `host`, returning any matching addresses.
@@ -7966,113 +8094,600 @@ index 000000000..8b39974aa
 +    Some(out)
 +}
 +
-+/// Read the first `nameserver` from `/etc/resolv.conf`.
-+fn resolv_conf_nameserver() -> Option<SocketAddr> {
-+    let text = crate::fs::read_to_string("/etc/resolv.conf").ok()?;
-+    for line in text.lines() {
-+        let line = line.trim();
-+        if let Some(rest) = line.strip_prefix("nameserver") {
-+            if let Ok(ip) = rest.trim().parse::<IpAddr>() {
-+                return Some(SocketAddr::new(ip, 53));
++// ---------------------------------------------------------------------------
++// DNS stub resolver
++//
++// Follows glibc's resolver semantics: `/etc/resolv.conf` `nameserver` (up to
++// 3), `search`/`domain`, `options ndots: timeout: attempts: rotate`, plus the
++// `LOCALDOMAIN` and `RES_OPTIONS` environment overrides. For every candidate
++// name (search-list expansion as in `res_search`), the A and AAAA queries are
++// sent together on one connected UDP socket per server; replies are only
++// accepted when their random ID, header and question match. Truncated replies
++// are retried over TCP, SERVFAIL/REFUSED moves on to the next server, NXDOMAIN
++// moves on to the next search candidate. Results list IPv4 before IPv6.
++// ---------------------------------------------------------------------------
++
++const MAXNS: usize = 3;
++const T_A: u16 = 1;
++const T_CNAME: u16 = 5;
++const T_AAAA: u16 = 28;
++const C_IN: u16 = 1;
++const RCODE_NXDOMAIN: u16 = 3;
++
++struct ResolvConf {
++    servers: Vec<SocketAddr>,
++    search: Vec<String>,
++    ndots: usize,
++    /// Base per-query timeout in seconds (glibc `retrans`).
++    timeout: u32,
++    attempts: u32,
++    rotate: bool,
++}
++
++fn read_resolv_conf() -> ResolvConf {
++    let mut conf = ResolvConf {
++        servers: Vec::new(),
++        search: Vec::new(),
++        ndots: 1,
++        timeout: 5,
++        attempts: 2,
++        rotate: false,
++    };
++    if let Ok(text) = crate::fs::read_to_string("/etc/resolv.conf") {
++        for line in text.lines() {
++            let line = line.split(['#', ';']).next().unwrap_or("");
++            let mut words = line.split_ascii_whitespace();
++            match words.next() {
++                Some("nameserver") => {
++                    if conf.servers.len() < MAXNS {
++                        if let Some(addr) = words.next().and_then(parse_nameserver) {
++                            conf.servers.push(addr);
++                        }
++                    }
++                }
++                Some("domain") => {
++                    conf.search = words.next().map(|d| vec![d.into()]).unwrap_or_default();
++                }
++                Some("search") => conf.search = words.map(String::from).collect(),
++                Some("options") => apply_options(&mut conf, words),
++                _ => {}
 +            }
 +        }
 +    }
-+    None
++    if let Some(local) = crate::env::var_os("LOCALDOMAIN") {
++        if let Some(local) = local.to_str() {
++            conf.search = local.split_ascii_whitespace().map(String::from).collect();
++        }
++    }
++    if let Some(opts) = crate::env::var_os("RES_OPTIONS") {
++        if let Some(opts) = opts.to_str() {
++            apply_options(&mut conf, opts.split_ascii_whitespace());
++        }
++    }
++    if conf.servers.is_empty() {
++        conf.servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53));
++    }
++    conf
 +}
 +
-+/// Issue one DNS query (`qtype` = 1 for A, 28 for AAAA) over UDP and return the
-+/// addresses in the answer section.
-+fn dns_query(server: &SocketAddr, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
-+    let mut q: Vec<u8> = Vec::with_capacity(host.len() + 32);
-+    q.extend_from_slice(&0x4652u16.to_be_bytes()); // id ("FR")
-+    q.extend_from_slice(&[0x01, 0x00]); // flags: recursion desired
-+    q.extend_from_slice(&1u16.to_be_bytes()); // qdcount
-+    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // an/ns/ar counts
-+    for label in host.split('.') {
-+        if label.is_empty() {
++/// Apply `options` words; limits are glibc's (`RES_MAXNDOTS`, `RES_MAXRETRANS`,
++/// `RES_MAXRETRY`).
++fn apply_options<'a>(conf: &mut ResolvConf, words: impl Iterator<Item = &'a str>) {
++    for w in words {
++        if let Some(v) = w.strip_prefix("ndots:") {
++            if let Ok(n) = v.parse::<usize>() {
++                conf.ndots = n.min(15);
++            }
++        } else if let Some(v) = w.strip_prefix("timeout:") {
++            if let Ok(n) = v.parse::<u32>() {
++                conf.timeout = n.min(30);
++            }
++        } else if let Some(v) = w.strip_prefix("attempts:") {
++            if let Ok(n) = v.parse::<u32>() {
++                conf.attempts = n.clamp(1, 5);
++            }
++        } else if w == "rotate" {
++            conf.rotate = true;
++        }
++    }
++}
++
++/// `a.b.c.d`, `x::y`, or `fe80::1%N` (numeric scope id only).
++fn parse_nameserver(s: &str) -> Option<SocketAddr> {
++    if let Ok(ip) = s.parse::<IpAddr>() {
++        return Some(SocketAddr::new(ip, 53));
++    }
++    let (ip, scope) = s.split_once('%')?;
++    let ip: Ipv6Addr = ip.parse().ok()?;
++    Some(SocketAddr::V6(SocketAddrV6::new(ip, 53, 0, scope.parse().ok()?)))
++}
++
++/// Encode a dotted name (no trailing dot) as wire-format labels, rejecting
++/// empty labels, labels over 63 bytes and names over 255 wire bytes.
++fn encode_name(name: &str) -> Option<Vec<u8>> {
++    if name.is_empty() {
++        return None;
++    }
++    let mut out = Vec::with_capacity(name.len() + 2);
++    for label in name.split('.') {
++        if label.is_empty() || label.len() > 63 {
++            return None;
++        }
++        out.push(label.len() as u8);
++        out.extend_from_slice(label.as_bytes());
++    }
++    out.push(0);
++    if out.len() > 255 { None } else { Some(out) }
++}
++
++/// Why a single candidate name produced no addresses (glibc `h_errno`).
++#[derive(Clone, Copy, PartialEq)]
++enum DnsFail {
++    /// NXDOMAIN (`HOST_NOT_FOUND`).
++    NoName,
++    /// The name exists but has no A/AAAA records (`NO_DATA`).
++    NoData,
++    /// Timeout, unreachable servers or server failure (`TRY_AGAIN`);
++    /// `servfail` is set when the last failure was a SERVFAIL-like rcode,
++    /// which lets the search list continue.
++    TryAgain { servfail: bool },
++}
++
++impl DnsFail {
++    fn into_error(self) -> io::Error {
++        match self {
++            DnsFail::NoName => io::const_error!(
++                io::ErrorKind::Uncategorized,
++                "failed to lookup address information: Name or service not known",
++            ),
++            DnsFail::NoData => io::const_error!(
++                io::ErrorKind::Uncategorized,
++                "failed to lookup address information: No address associated with hostname",
++            ),
++            DnsFail::TryAgain { .. } => io::const_error!(
++                io::ErrorKind::Uncategorized,
++                "failed to lookup address information: Temporary failure in name resolution",
++            ),
++        }
++    }
++}
++
++/// Resolve `host` through DNS, applying the search list like glibc's
++/// `res_search`.
++fn dns_lookup(host: &str) -> io::Result<Vec<IpAddr>> {
++    let invalid = || {
++        io::const_error!(
++            io::ErrorKind::InvalidInput,
++            "failed to lookup address information: invalid host name",
++        )
++    };
++    let (name, absolute) = match host.strip_suffix('.') {
++        Some(n) => (n, true),
++        None => (host, false),
++    };
++    let wire = encode_name(name).ok_or_else(invalid)?;
++    let conf = read_resolv_conf();
++    let mut ctx = DnsContext { conf: &conf, dead: 0 };
++
++    let dots = name.bytes().filter(|&b| b == b'.').count();
++    let mut saved = None;
++    let mut tried_as_is = false;
++    let mut got_nodata = false;
++    let mut got_servfail = false;
++    let mut last = DnsFail::NoName;
++
++    if absolute || dots >= conf.ndots {
++        match ctx.query_name(&wire) {
++            Ok(ips) => return Ok(ips),
++            Err(e) if absolute => return Err(e.into_error()),
++            Err(e) => {
++                saved = Some(e);
++                last = e;
++            }
++        }
++        tried_as_is = true;
++    }
++    if !absolute {
++        for domain in &conf.search {
++            let domain = domain.strip_suffix('.').unwrap_or(domain);
++            let result = if domain.is_empty() {
++                // The root domain in the search list means "as is".
++                if tried_as_is {
++                    continue;
++                }
++                tried_as_is = true;
++                ctx.query_name(&wire)
++            } else {
++                let full = format!("{name}.{domain}");
++                let Some(full) = encode_name(&full) else { continue };
++                ctx.query_name(&full)
++            };
++            match result {
++                Ok(ips) => return Ok(ips),
++                Err(e) => {
++                    last = e;
++                    match e {
++                        DnsFail::NoName => {}
++                        DnsFail::NoData => got_nodata = true,
++                        DnsFail::TryAgain { servfail: true } => got_servfail = true,
++                        // A timeout ends the search (glibc does the same).
++                        DnsFail::TryAgain { servfail: false } => break,
++                    }
++                }
++            }
++        }
++    }
++    if !tried_as_is {
++        match ctx.query_name(&wire) {
++            Ok(ips) => return Ok(ips),
++            Err(e) => last = e,
++        }
++    }
++    let fail = if let Some(s) = saved {
++        s
++    } else if got_nodata {
++        DnsFail::NoData
++    } else if got_servfail {
++        DnsFail::TryAgain { servfail: true }
++    } else {
++        last
++    };
++    Err(fail.into_error())
++}
++
++struct DnsContext<'a> {
++    conf: &'a ResolvConf,
++    /// Servers that refused or were unreachable during this lookup.
++    dead: u8,
++}
++
++/// One outstanding question (A or AAAA) for the current candidate name.
++struct Question {
++    qtype: u16,
++    id: u16,
++    /// `Some(Ok(addrs))` for NOERROR (possibly empty), `Some(Err(()))` for
++    /// NXDOMAIN, `None` while unanswered.
++    answer: Option<Result<Vec<IpAddr>, ()>>,
++}
++
++/// How an exchange with one server ended for the questions still unanswered.
++enum ServerEnd {
++    Done,
++    TimedOut,
++    ServFail,
++    Unreachable,
++}
++
++impl DnsContext<'_> {
++    /// Query A and AAAA for one fully-qualified candidate (wire format),
++    /// cycling through the servers like glibc's `res_send`.
++    fn query_name(&mut self, qname: &[u8]) -> Result<Vec<IpAddr>, DnsFail> {
++        use crate::sync::atomic::{AtomicUsize, Ordering};
++        static ROTATE: AtomicUsize = AtomicUsize::new(0);
++
++        let conf = self.conf;
++        let n = conf.servers.len();
++        let start = if conf.rotate { ROTATE.fetch_add(1, Ordering::Relaxed) % n } else { 0 };
++        let mut qs = [
++            Question { qtype: T_A, id: 0, answer: None },
++            Question { qtype: T_AAAA, id: 0, answer: None },
++        ];
++        let mut servfail = false;
++        'attempts: for _ in 0..conf.attempts {
++            for i in 0..n {
++                if qs.iter().all(|q| q.answer.is_some()) {
++                    break 'attempts;
++                }
++                let k = (start + i) % n;
++                if self.dead & (1 << k) != 0 {
++                    continue;
++                }
++                // glibc's `send_dg`: `retrans` for the first server,
++                // `(retrans << index) / nscount` for the others; at least 1 s.
++                let mut secs = conf.timeout;
++                if k > 0 {
++                    secs = (secs << k) / n as u32;
++                }
++                let secs = secs.max(1);
++                let server = &conf.servers[k];
++                match udp_exchange(server, qname, &mut qs, Duration::from_secs(secs.into())) {
++                    ServerEnd::Done => {}
++                    ServerEnd::TimedOut => servfail = false,
++                    ServerEnd::ServFail => servfail = true,
++                    ServerEnd::Unreachable => {
++                        servfail = false;
++                        self.dead |= 1 << k;
++                    }
++                }
++            }
++        }
++
++        let mut ips = Vec::new();
++        for q in &qs {
++            if let Some(Ok(a)) = &q.answer {
++                ips.extend_from_slice(a);
++            }
++        }
++        if !ips.is_empty() {
++            return Ok(ips);
++        }
++        match (&qs[0].answer, &qs[1].answer) {
++            (Some(Err(())), Some(Err(()))) => Err(DnsFail::NoName),
++            (Some(_), Some(_)) => Err(DnsFail::NoData),
++            _ => Err(DnsFail::TryAgain { servfail }),
++        }
++    }
++}
++
++/// Build a standard recursive query for (`qname`, `qtype`, IN).
++fn build_query(pkt: &mut Vec<u8>, id: u16, qname: &[u8], qtype: u16) {
++    pkt.clear();
++    pkt.extend_from_slice(&id.to_be_bytes());
++    pkt.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD; qdcount 1
++    pkt.extend_from_slice(qname);
++    pkt.extend_from_slice(&qtype.to_be_bytes());
++    pkt.extend_from_slice(&C_IN.to_be_bytes());
++}
++
++/// Send the unanswered questions in `qs` to `server` over one connected UDP
++/// socket and collect validated replies until all are answered or `timeout`
++/// elapses.
++fn udp_exchange(
++    server: &SocketAddr,
++    qname: &[u8],
++    qs: &mut [Question; 2],
++    timeout: Duration,
++) -> ServerEnd {
++    let Ok(sock) = Socket::new_for_addr(server, SOCK_DGRAM) else { return ServerEnd::Unreachable };
++    if sock.connect(server).is_err() {
++        return ServerEnd::Unreachable;
++    }
++    let mut ids = [0u8; 4];
++    crate::sys::random::fill_bytes(&mut ids);
++    let mut waiting = [false; 2];
++    let mut pkt = Vec::with_capacity(qname.len() + 16);
++    for (i, q) in qs.iter_mut().enumerate() {
++        if q.answer.is_some() {
 +            continue;
 +        }
-+        if label.len() > 63 {
-+            return Err(io::const_error!(io::ErrorKind::InvalidInput, "dns label too long"));
-+        }
-+        q.push(label.len() as u8);
-+        q.extend_from_slice(label.as_bytes());
-+    }
-+    q.push(0); // root label
-+    q.extend_from_slice(&qtype.to_be_bytes());
-+    q.extend_from_slice(&1u16.to_be_bytes()); // class IN
-+
-+    let bind: SocketAddr = match server {
-+        SocketAddr::V4(..) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-+        SocketAddr::V6(..) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-+    };
-+    let sock = UdpSocket::bind(&bind)?;
-+    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
-+    sock.send_to(&q, server)?;
-+
-+    let mut resp = [0u8; 1500];
-+    let (n, _) = sock.recv_from(&mut resp)?;
-+    parse_dns_answers(&resp[..n], qtype)
-+}
-+
-+/// Advance past a (possibly compressed) DNS name, returning the offset just
-+/// after it in the record stream.
-+fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
-+    loop {
-+        let len = *buf.get(pos)?;
-+        if len & 0xc0 == 0xc0 {
-+            // Compression pointer: two bytes, name ends here.
-+            return Some(pos + 2);
-+        }
-+        if len == 0 {
-+            return Some(pos + 1);
-+        }
-+        pos += 1 + len as usize;
-+    }
-+}
-+
-+fn parse_dns_answers(buf: &[u8], qtype: u16) -> io::Result<Vec<IpAddr>> {
-+    let bad = || io::const_error!(io::ErrorKind::InvalidData, "malformed DNS response");
-+    if buf.len() < 12 {
-+        return Err(bad());
-+    }
-+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]);
-+    let ancount = u16::from_be_bytes([buf[6], buf[7]]);
-+    let mut pos = 12;
-+    // Skip the questions.
-+    for _ in 0..qdcount {
-+        pos = skip_name(buf, pos).ok_or_else(bad)?;
-+        pos += 4; // qtype + qclass
-+    }
-+    let mut out = Vec::new();
-+    for _ in 0..ancount {
-+        pos = skip_name(buf, pos).ok_or_else(bad)?;
-+        if pos + 10 > buf.len() {
-+            return Err(bad());
-+        }
-+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
-+        pos += 10;
-+        if pos + rdlen > buf.len() {
-+            return Err(bad());
-+        }
-+        if rtype == qtype {
-+            if qtype == 1 && rdlen == 4 {
-+                out.push(IpAddr::V4(Ipv4Addr::new(
-+                    buf[pos],
-+                    buf[pos + 1],
-+                    buf[pos + 2],
-+                    buf[pos + 3],
-+                )));
-+            } else if qtype == 28 && rdlen == 16 {
-+                let mut o = [0u8; 16];
-+                o.copy_from_slice(&buf[pos..pos + 16]);
-+                out.push(IpAddr::V6(o.into()));
++        q.id = u16::from_ne_bytes([ids[2 * i], ids[2 * i + 1]]);
++        build_query(&mut pkt, q.id, qname, q.qtype);
++        loop {
++            match sock.write(&pkt) {
++                Ok(_) => break,
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                Err(_) => return ServerEnd::Unreachable,
 +            }
 +        }
-+        pos += rdlen;
++        waiting[i] = true;
 +    }
-+    Ok(out)
++
++    let deadline = Instant::now() + timeout;
++    let mut end = ServerEnd::Done;
++    let mut buf = [0u8; 2048];
++    while waiting.iter().any(|&w| w) {
++        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
++        else {
++            return ServerEnd::TimedOut;
++        };
++        match poll_in(&sock, left) {
++            Ok(true) => {}
++            Ok(false) => continue,
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(_) => return ServerEnd::Unreachable,
++        }
++        let (len, from) = match sock.recv_from_with_flags(&mut buf, libc::MSG_DONTWAIT as usize) {
++            Ok(r) => r,
++            Err(e)
++                if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) =>
++            {
++                continue;
++            }
++            // ECONNREFUSED (ICMP port unreachable) and friends.
++            Err(_) => return ServerEnd::Unreachable,
++        };
++        // The socket is connected, so the kernel already filters by peer;
++        // check anyway.
++        if from.ip() != server.ip() || from.port() != server.port() {
++            continue;
++        }
++        let resp = &buf[..len];
++        let Some(i) = (0..2).find(|&i| {
++            waiting[i] && check_reply(resp, qs[i].id, qname, qs[i].qtype).is_some()
++        }) else {
++            continue; // Not ours: keep waiting.
++        };
++        waiting[i] = false;
++        let mut reply = check_reply(resp, qs[i].id, qname, qs[i].qtype).unwrap();
++        let tcp_resp;
++        if reply.truncated {
++            build_query(&mut pkt, qs[i].id, qname, qs[i].qtype);
++            let Some(r) = tcp_query(server, &pkt, timeout) else {
++                end = ServerEnd::TimedOut;
++                continue;
++            };
++            tcp_resp = r;
++            match check_reply(&tcp_resp, qs[i].id, qname, qs[i].qtype) {
++                Some(r) if !r.truncated => reply = r,
++                _ => {
++                    end = ServerEnd::TimedOut;
++                    continue;
++                }
++            }
++        }
++        match reply.rcode {
++            0 => match parse_answers(reply.msg, reply.answers_at, qname, qs[i].qtype) {
++                Some(ips) => qs[i].answer = Some(Ok(ips)),
++                None => end = ServerEnd::TimedOut, // malformed: try the next server
++            },
++            RCODE_NXDOMAIN => qs[i].answer = Some(Err(())),
++            // SERVFAIL, REFUSED, FORMERR, NOTIMP, ...: next server.
++            _ => end = ServerEnd::ServFail,
++        }
++    }
++    end
++}
++
++/// Wait until `sock` is readable (or has a pending error).
++fn poll_in(sock: &Socket, timeout: Duration) -> io::Result<bool> {
++    #[repr(C)]
++    struct PollFd {
++        fd: i32,
++        events: i16,
++        revents: i16,
++    }
++    const POLLIN: i16 = 0x1;
++    let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
++    let mut pfd = PollFd { fd: sock.0.raw(), events: POLLIN, revents: 0 };
++    match sysc::ret(unsafe { sysc::poll((&mut pfd as *mut PollFd).expose_provenance(), 1, ms) }) {
++        Ok(n) => Ok(n > 0),
++        Err(e) => Err(io::Error::from_raw_os_error(e)),
++    }
++}
++
++/// Repeat a DNS query over TCP (RFC 7766 framing) after a truncated reply.
++fn tcp_query(server: &SocketAddr, pkt: &[u8], timeout: Duration) -> Option<Vec<u8>> {
++    let deadline = Instant::now() + timeout;
++    let left = || deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
++    let sock = Socket::new_for_addr(server, SOCK_STREAM).ok()?;
++    sock.connect_timeout(server, left()?).ok()?;
++
++    let mut msg = Vec::with_capacity(pkt.len() + 2);
++    msg.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
++    msg.extend_from_slice(pkt);
++    let mut sent = 0;
++    while sent < msg.len() {
++        sock.set_timeout(Some(left()?), SO_SNDTIMEO as c_int).ok()?;
++        match sock.write(&msg[sent..]) {
++            Ok(0) => return None,
++            Ok(n) => sent += n,
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++            Err(_) => return None,
++        }
++    }
++
++    let read_exact = |buf: &mut [u8]| -> Option<()> {
++        let mut got = 0;
++        while got < buf.len() {
++            sock.set_timeout(Some(left()?), SO_RCVTIMEO as c_int).ok()?;
++            match sock.read(&mut buf[got..]) {
++                Ok(0) => return None,
++                Ok(n) => got += n,
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(_) => return None,
++            }
++        }
++        Some(())
++    };
++    let mut len = [0u8; 2];
++    read_exact(&mut len)?;
++    let mut resp = vec![0u8; u16::from_be_bytes(len) as usize];
++    read_exact(&mut resp)?;
++    Some(resp)
++}
++
++/// A reply whose header and question match what we asked.
++struct Reply<'a> {
++    msg: &'a [u8],
++    rcode: u16,
++    truncated: bool,
++    answers_at: usize,
++}
++
++/// Validate a reply against the query (`id`, `qname`, `qtype`, IN): ID, QR
++/// bit, opcode QUERY and an identical (case-insensitive) single question.
++fn check_reply<'a>(msg: &'a [u8], id: u16, qname: &[u8], qtype: u16) -> Option<Reply<'a>> {
++    let hdr = msg.get(..12)?;
++    let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
++    if u16::from_be_bytes([hdr[0], hdr[1]]) != id
++        || flags & 0x8000 == 0 // QR: response
++        || (flags >> 11) & 0xf != 0 // opcode QUERY
++        || u16::from_be_bytes([hdr[4], hdr[5]]) != 1
++    {
++        return None;
++    }
++    let mut name = [0u8; 255];
++    let (len, pos) = read_name(msg, 12, &mut name)?;
++    if !name[..len].eq_ignore_ascii_case(qname) {
++        return None;
++    }
++    let q = msg.get(pos..pos + 4)?;
++    if u16::from_be_bytes([q[0], q[1]]) != qtype || u16::from_be_bytes([q[2], q[3]]) != C_IN {
++        return None;
++    }
++    Some(Reply { msg, rcode: flags & 0xf, truncated: flags & 0x0200 != 0, answers_at: pos + 4 })
++}
++
++/// Read a possibly-compressed name at `pos` into `out` in wire format.
++/// Returns the wire length and the offset just past the name in `msg`.
++fn read_name(msg: &[u8], mut pos: usize, out: &mut [u8; 255]) -> Option<(usize, usize)> {
++    let mut len = 0;
++    let mut end = None;
++    let mut jumps = 0;
++    loop {
++        let l = *msg.get(pos)? as usize;
++        match l & 0xc0 {
++            0xc0 => {
++                jumps += 1;
++                if jumps > 32 {
++                    return None;
++                }
++                end.get_or_insert(pos + 2);
++                pos = (l & 0x3f) << 8 | *msg.get(pos + 1)? as usize;
++            }
++            0 => {
++                if len + 1 + l > out.len() {
++                    return None;
++                }
++                out[len] = l as u8;
++                out[len + 1..len + 1 + l].copy_from_slice(msg.get(pos + 1..pos + 1 + l)?);
++                len += 1 + l;
++                pos += 1 + l;
++                if l == 0 {
++                    return Some((len, end.unwrap_or(pos)));
++                }
++            }
++            _ => return None,
++        }
++    }
++}
++
++/// Collect the `qtype` addresses of class IN from the answer section, only
++/// for owners that are `qname` or a CNAME target reached from it.
++fn parse_answers(msg: &[u8], mut pos: usize, qname: &[u8], qtype: u16) -> Option<Vec<IpAddr>> {
++    let ancount = u16::from_be_bytes([msg[6], msg[7]]);
++    let mut chain: Vec<Vec<u8>> = vec![qname.to_vec()];
++    let mut owner = [0u8; 255];
++    let mut out = Vec::new();
++    for _ in 0..ancount {
++        let (olen, p) = read_name(msg, pos, &mut owner)?;
++        let rr = msg.get(p..p + 10)?;
++        let rtype = u16::from_be_bytes([rr[0], rr[1]]);
++        let rclass = u16::from_be_bytes([rr[2], rr[3]]);
++        let rdlen = u16::from_be_bytes([rr[8], rr[9]]) as usize;
++        let rdata = msg.get(p + 10..p + 10 + rdlen)?;
++        pos = p + 10 + rdlen;
++        if rclass != C_IN || !chain.iter().any(|c| c.eq_ignore_ascii_case(&owner[..olen])) {
++            continue;
++        }
++        match (rtype, rdata.len()) {
++            (T_CNAME, _) if chain.len() < 16 => {
++                let mut target = [0u8; 255];
++                let (tlen, _) = read_name(msg, p + 10, &mut target)?;
++                chain.push(target[..tlen].to_vec());
++            }
++            (T_A, 4) if qtype == T_A => {
++                out.push(IpAddr::V4(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3])));
++            }
++            (T_AAAA, 16) if qtype == T_AAAA => {
++                let mut o = [0u8; 16];
++                o.copy_from_slice(rdata);
++                out.push(IpAddr::V6(o.into()));
++            }
++            _ => {}
++        }
++    }
++    Some(out)
 +}
 diff --git a/library/std/src/sys/net/connection/mod.rs b/library/std/src/sys/net/connection/mod.rs
 index 2f064914a..3c492daf6 100644
@@ -8798,10 +9413,10 @@ index 000000000..207516064
 +}
 diff --git a/library/std/src/sys/pal/fullrust/common.rs b/library/std/src/sys/pal/fullrust/common.rs
 new file mode 100644
-index 000000000..4f09718c8
+index 000000000..6ada088e5
 --- /dev/null
 +++ b/library/std/src/sys/pal/fullrust/common.rs
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,188 @@
 +use crate::io as std_io;
 +use crate::sync::atomic::{AtomicBool, Ordering};
 +
@@ -8812,6 +9427,9 @@ index 000000000..4f09718c8
 +//
 +// SAFETY: must be called only once during runtime initialization.
 +pub unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
++    // Before anything can open a file: if the parent left fd 0, 1 or 2 closed,
++    // the next `open` would land there and `println!` would write into it.
++    unsafe { sanitize_standard_fds() };
 +    unsafe { crate::sys::args::init(argc, argv) };
 +    // Stack layout: [argv0..argv(argc-1)][NULL][envp0..][NULL]. So `envp` begins
 +    // one past the argv NULL terminator, i.e. at `argv[argc + 1]`.
@@ -8824,6 +9442,29 @@ index 000000000..4f09718c8
 +    // clear message instead of a bare SIGSEGV on overflow). Spawned threads set
 +    // up their own guard + alt-stack in `thread.rs`.
 +    unsafe { super::stack_overflow::init() };
++}
++
++/// Reopen any of fds 0-2 that is closed on `/dev/null`, as the unix backend's
++/// `sanitize_standard_fds` does. Aborts if that is impossible.
++unsafe fn sanitize_standard_fds() {
++    use super::sysc;
++    const F_GETFD: usize = 1;
++    const EBADF: i32 = 9;
++    const O_RDWR: usize = 2;
++    const AT_FDCWD: usize = (-100isize) as usize;
++    for fd in 0..3usize {
++        let r = unsafe { sysc::syscall3(sysc::FCNTL, fd, F_GETFD, 0) };
++        if sysc::ret(r) != Err(EBADF) {
++            continue;
++        }
++        // The lowest free fd is `fd` itself (the lower ones are open by now).
++        let r = unsafe {
++            sysc::syscall4(sysc::OPENAT, AT_FDCWD, c"/dev/null".as_ptr().expose_provenance(), O_RDWR, 0)
++        };
++        if sysc::ret(r) != Ok(fd) {
++            abort_internal();
++        }
++    }
 +}
 +
 +// SIGPIPE handling. The `sigpipe` byte is the disposition the compiler derived
@@ -8945,9 +9586,22 @@ index 000000000..4f09718c8
 +    }
 +}
 +
++/// Terminate with SIGABRT, like libc `abort()`: the parent sees
++/// "signal: 6 (SIGABRT)" (and a core dump is possible), not an exit code.
 +pub fn abort_internal() -> ! {
++    use super::sysc;
++    const SIGABRT: usize = 6;
++    const SIG_DFL: usize = 0;
++    const SIG_UNBLOCK: usize = 1;
 +    unsafe {
-+        super::sysc::syscall1(super::sysc::EXIT_GROUP, 134);
++        sysc::sigaction(SIGABRT, SIG_DFL, 0);
++        let mask: u64 = 1 << (SIGABRT - 1);
++        sysc::syscall4(sysc::RT_SIGPROCMASK, SIG_UNBLOCK, (&raw const mask).expose_provenance(), 0, 8);
++        let pid = sysc::syscall1(sysc::GETPID, 0);
++        let tid = sysc::syscall1(sysc::GETTID, 0);
++        sysc::syscall3(sysc::TGKILL, pid, tid, SIGABRT);
++        // Not reached unless the signal could not be delivered.
++        sysc::syscall1(sysc::EXIT_GROUP, 134);
 +    }
 +    core::intrinsics::abort()
 +}
@@ -9265,10 +9919,10 @@ index 000000000..ef0685251
 +}
 diff --git a/library/std/src/sys/pal/fullrust/futex.rs b/library/std/src/sys/pal/fullrust/futex.rs
 new file mode 100644
-index 000000000..41bb801ef
+index 000000000..47648bda1
 --- /dev/null
 +++ b/library/std/src/sys/pal/fullrust/futex.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,87 @@
 +//! Futex primitives on the raw Linux `futex(2)` syscall (private futexes).
 +//!
 +//! This is the interface std's futex-based Mutex/Condvar/RwLock/Once/Parker are
@@ -9290,27 +9944,52 @@ index 000000000..41bb801ef
 +pub type SmallPrimitive = u32;
 +
 +const SYS_FUTEX: usize = sysc::FUTEX;
-+const FUTEX_WAIT_PRIVATE: usize = 0 | 128; // FUTEX_WAIT | FUTEX_PRIVATE_FLAG
 +const FUTEX_WAKE_PRIVATE: usize = 1 | 128; // FUTEX_WAKE | FUTEX_PRIVATE_FLAG
++// FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG: like FUTEX_WAIT, but the timeout is an
++// *absolute* CLOCK_MONOTONIC time, so a retry after EINTR keeps the deadline.
++const FUTEX_WAIT_BITSET_PRIVATE: usize = 9 | 128;
++const FUTEX_BITSET_MATCH_ANY: usize = u32::MAX as usize;
++
++/// `now(CLOCK_MONOTONIC) + d` as a timespec, or `None` if it overflows (a
++/// timeout that far away is the same as no timeout).
++fn deadline(d: Duration) -> Option<[i64; 2]> {
++    const CLOCK_MONOTONIC: usize = 1;
++    let mut now = [0i64; 2];
++    unsafe { sysc::syscall2(sysc::CLOCK_GETTIME, CLOCK_MONOTONIC, now.as_mut_ptr().expose_provenance()) };
++    let secs = i64::try_from(d.as_secs()).ok()?.checked_add(now[0])?;
++    let nsec = now[1] + d.subsec_nanos() as i64;
++    if nsec >= 1_000_000_000 {
++        Some([secs.checked_add(1)?, nsec - 1_000_000_000])
++    } else {
++        Some([secs, nsec])
++    }
++}
 +
 +/// Waits for a `futex_wake` operation to wake us, returning early if the futex
 +/// no longer holds `expected`. Returns false on timeout, true otherwise.
 +pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
-+    let ptr = futex as *const Atomic<u32> as usize;
-+    // `FUTEX_WAIT` takes a *relative* timeout (timespec), or NULL for forever.
-+    let ts = timeout.map(|d| [d.as_secs() as i64, d.subsec_nanos() as i64]);
++    let ptr = (futex as *const Atomic<u32>).expose_provenance();
++    let ts = timeout.and_then(deadline);
 +    loop {
 +        // No need to wait if the value already changed.
 +        if futex.load(Relaxed) != expected {
 +            return true;
 +        }
-+        let ts_ptr = ts.as_ref().map_or(0usize, |t| t.as_ptr() as usize);
++        let ts_ptr = ts.as_ref().map_or(0usize, |t| t.as_ptr().expose_provenance());
 +        let r = unsafe {
-+            sysc::syscall6(SYS_FUTEX, ptr, FUTEX_WAIT_PRIVATE, expected as usize, ts_ptr, 0, 0)
++            sysc::syscall6(
++                SYS_FUTEX,
++                ptr,
++                FUTEX_WAIT_BITSET_PRIVATE,
++                expected as usize,
++                ts_ptr,
++                0,
++                FUTEX_BITSET_MATCH_ANY,
++            )
 +        };
 +        match sysc::ret(r) {
 +            Err(110) => return false, // ETIMEDOUT
-+            Err(4) => continue,       // EINTR
++            Err(4) => continue,       // EINTR: same absolute deadline
 +            _ => return true,         // woken, or EAGAIN (value changed)
 +        }
 +    }
@@ -9319,14 +9998,14 @@ index 000000000..41bb801ef
 +/// Wakes one thread blocked on `futex_wait` on this futex. Returns whether a
 +/// thread was actually woken.
 +pub fn futex_wake(futex: &Atomic<u32>) -> bool {
-+    let ptr = futex as *const Atomic<u32> as usize;
++    let ptr = (futex as *const Atomic<u32>).expose_provenance();
 +    let r = unsafe { sysc::syscall3(SYS_FUTEX, ptr, FUTEX_WAKE_PRIVATE, 1) };
 +    sysc::ret(r).map(|n| n > 0).unwrap_or(false)
 +}
 +
 +/// Wakes all threads blocked on `futex_wait` on this futex.
 +pub fn futex_wake_all(futex: &Atomic<u32>) {
-+    let ptr = futex as *const Atomic<u32> as usize;
++    let ptr = (futex as *const Atomic<u32>).expose_provenance();
 +    unsafe {
 +        sysc::syscall3(SYS_FUTEX, ptr, FUTEX_WAKE_PRIVATE, i32::MAX as usize);
 +    }
@@ -11246,10 +11925,10 @@ index 000000000..a11c8647b
 +}
 diff --git a/library/std/src/sys/pal/fullrust/mod.rs b/library/std/src/sys/pal/fullrust/mod.rs
 new file mode 100644
-index 000000000..88c3f9dca
+index 000000000..38accda86
 --- /dev/null
 +++ b/library/std/src/sys/pal/fullrust/mod.rs
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,401 @@
 +//! The `fullrust` platform abstraction layer: libc-free Linux on raw syscalls.
 +//!
 +//! This pal provides what a hosted std gets from libc + crt0: the process entry
@@ -11426,15 +12105,17 @@ index 000000000..88c3f9dca
 +        unsafe { syscall5(PPOLL, fds, n, tsp, 0, 8) }
 +    }
 +
-+    /// `nanosleep(ts, NULL)` with a `[i64; 2]` timespec.
-+    pub unsafe fn nanosleep(ts: &[i64; 2]) -> usize {
++    /// `nanosleep(ts, rem)` with `[i64; 2]` timespecs. On EINTR the kernel
++    /// writes the unslept time to `rem`.
++    pub unsafe fn nanosleep(ts: &[i64; 2], rem: &mut [i64; 2]) -> usize {
 +        let ts = ts.as_ptr().expose_provenance();
++        let rem = rem.as_mut_ptr().expose_provenance();
 +        #[cfg(target_pointer_width = "64")]
-+        return unsafe { syscall2(NANOSLEEP, ts, 0) };
++        return unsafe { syscall2(NANOSLEEP, ts, rem) };
 +        #[cfg(target_pointer_width = "32")]
 +        {
 +            const CLOCK_MONOTONIC: usize = 1;
-+            unsafe { syscall4(CLOCK_NANOSLEEP_TIME64, CLOCK_MONOTONIC, 0, ts, 0) }
++            unsafe { syscall4(CLOCK_NANOSLEEP_TIME64, CLOCK_MONOTONIC, 0, ts, rem) }
 +        }
 +    }
 +
@@ -11651,13 +12332,13 @@ index 000000000..88c3f9dca
 +}
 diff --git a/library/std/src/sys/pal/fullrust/os.rs b/library/std/src/sys/pal/fullrust/os.rs
 new file mode 100644
-index 000000000..b19f4ae5c
+index 000000000..f6425a163
 --- /dev/null
 +++ b/library/std/src/sys/pal/fullrust/os.rs
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,402 @@
 +use super::sysc;
 +use crate::error::Error as StdError;
-+use crate::ffi::{CString, OsStr, OsString};
++use crate::ffi::{CStr, CString, OsStr, OsString};
 +use crate::path::{self, PathBuf};
 +use crate::{fmt, io};
 +
@@ -11672,6 +12353,8 @@ index 000000000..b19f4ae5c
 +/// back to the numeric form (matching `strerror`'s "Unknown error" spirit).
 +pub fn error_string(errno: i32) -> String {
 +    let msg = match errno {
++        // glibc strerror(3) texts for every Linux errno (generic numbering,
++        // shared by x86, x86_64, arm and aarch64).
 +        1 => "Operation not permitted",
 +        2 => "No such file or directory",
 +        3 => "No such process",
@@ -11686,6 +12369,7 @@ index 000000000..b19f4ae5c
 +        12 => "Cannot allocate memory",
 +        13 => "Permission denied",
 +        14 => "Bad address",
++        15 => "Block device required",
 +        16 => "Device or resource busy",
 +        17 => "File exists",
 +        18 => "Invalid cross-device link",
@@ -11696,40 +12380,112 @@ index 000000000..b19f4ae5c
 +        23 => "Too many open files in system",
 +        24 => "Too many open files",
 +        25 => "Inappropriate ioctl for device",
++        26 => "Text file busy",
 +        27 => "File too large",
 +        28 => "No space left on device",
 +        29 => "Illegal seek",
 +        30 => "Read-only file system",
 +        31 => "Too many links",
 +        32 => "Broken pipe",
++        33 => "Numerical argument out of domain",
 +        34 => "Numerical result out of range",
++        35 => "Resource deadlock avoided",
 +        36 => "File name too long",
++        37 => "No locks available",
 +        38 => "Function not implemented",
 +        39 => "Directory not empty",
 +        40 => "Too many levels of symbolic links",
++        42 => "No message of desired type",
++        43 => "Identifier removed",
++        44 => "Channel number out of range",
++        45 => "Level 2 not synchronized",
++        46 => "Level 3 halted",
++        47 => "Level 3 reset",
++        48 => "Link number out of range",
++        49 => "Protocol driver not attached",
++        50 => "No CSI structure available",
++        51 => "Level 2 halted",
++        52 => "Invalid exchange",
++        53 => "Invalid request descriptor",
++        54 => "Exchange full",
++        55 => "No anode",
++        56 => "Invalid request code",
++        57 => "Invalid slot",
++        59 => "Bad font file format",
++        60 => "Device not a stream",
 +        61 => "No data available",
 +        62 => "Timer expired",
++        63 => "Out of streams resources",
++        64 => "Machine is not on the network",
++        65 => "Package not installed",
++        66 => "Object is remote",
++        67 => "Link has been severed",
++        68 => "Advertise error",
++        69 => "Srmount error",
++        70 => "Communication error on send",
++        71 => "Protocol error",
++        72 => "Multihop attempted",
++        73 => "RFS specific error",
++        74 => "Bad message",
++        75 => "Value too large for defined data type",
++        76 => "Name not unique on network",
++        77 => "File descriptor in bad state",
++        78 => "Remote address changed",
++        79 => "Can not access a needed shared library",
++        80 => "Accessing a corrupted shared library",
++        81 => ".lib section in a.out corrupted",
++        82 => "Attempting to link in too many shared libraries",
++        83 => "Cannot exec a shared library directly",
++        84 => "Invalid or incomplete multibyte or wide character",
++        85 => "Interrupted system call should be restarted",
++        86 => "Streams pipe error",
++        87 => "Too many users",
 +        88 => "Socket operation on non-socket",
++        89 => "Destination address required",
 +        90 => "Message too long",
 +        91 => "Protocol wrong type for socket",
 +        92 => "Protocol not available",
 +        93 => "Protocol not supported",
++        94 => "Socket type not supported",
 +        95 => "Operation not supported",
++        96 => "Protocol family not supported",
 +        97 => "Address family not supported by protocol",
 +        98 => "Address already in use",
 +        99 => "Cannot assign requested address",
 +        100 => "Network is down",
 +        101 => "Network is unreachable",
++        102 => "Network dropped connection on reset",
 +        103 => "Software caused connection abort",
 +        104 => "Connection reset by peer",
 +        105 => "No buffer space available",
 +        106 => "Transport endpoint is already connected",
 +        107 => "Transport endpoint is not connected",
++        108 => "Cannot send after transport endpoint shutdown",
++        109 => "Too many references: cannot splice",
 +        110 => "Connection timed out",
 +        111 => "Connection refused",
++        112 => "Host is down",
 +        113 => "No route to host",
 +        114 => "Operation already in progress",
 +        115 => "Operation now in progress",
++        116 => "Stale file handle",
++        117 => "Structure needs cleaning",
++        118 => "Not a XENIX named type file",
++        119 => "No XENIX semaphores available",
++        120 => "Is a named type file",
++        121 => "Remote I/O error",
++        122 => "Disk quota exceeded",
++        123 => "No medium found",
++        124 => "Wrong medium type",
++        125 => "Operation canceled",
++        126 => "Required key not available",
++        127 => "Key has expired",
++        128 => "Key has been revoked",
++        129 => "Key was rejected by service",
++        130 => "Owner died",
++        131 => "State not recoverable",
++        132 => "Operation not possible due to RF-kill",
++        133 => "Memory page has hardware error",
 +        _ => return format!("Unknown error {errno}"),
 +    };
 +    msg.to_string()
@@ -11751,21 +12507,123 @@ index 000000000..b19f4ae5c
 +}
 +
 +pub fn getcwd() -> io::Result<PathBuf> {
-+    let mut buf = [0u8; 4096];
-+    let r = unsafe { sysc::syscall2(sysc::GETCWD, buf.as_mut_ptr() as usize, buf.len()) };
-+    match sysc::ret(r) {
-+        // getcwd writes the path plus a trailing NUL and returns the total length.
-+        Ok(len) => {
-+            let n = len.min(buf.len()).saturating_sub(1);
-+            Ok(PathBuf::from(os_string_from_bytes(&buf[..n])))
++    // The cwd can be longer than PATH_MAX; grow the buffer on ERANGE, as the
++    // unix backend does.
++    const ERANGE: i32 = 34;
++    let mut buf = crate::vec![0u8; 512];
++    loop {
++        let r = unsafe { sysc::syscall2(sysc::GETCWD, buf.as_mut_ptr().expose_provenance(), buf.len()) };
++        match sysc::ret(r) {
++            // getcwd writes the path plus a trailing NUL and returns the total length.
++            Ok(len) => {
++                let n = len.min(buf.len()).saturating_sub(1);
++                return Ok(PathBuf::from(os_string_from_bytes(&buf[..n])));
++            }
++            // The kernel caps its answer at one page. Like glibc, find the
++            // path ourselves past that.
++            Err(ENAMETOOLONG) if buf.len() >= 4096 => return getcwd_walk(),
++            Err(ERANGE) | Err(ENAMETOOLONG) => {
++                let new_len = buf.len() * 2;
++                buf.resize(new_len, 0);
++            }
++            Err(e) => return Err(io::Error::from_raw_os_error(e)),
 +        }
-+        Err(e) => Err(io::Error::from_raw_os_error(e)),
 +    }
++}
++
++const ENAMETOOLONG: i32 = 36;
++
++/// `(dev_major, dev_minor, ino)` of `name` in `dirfd` via `statx`.
++fn file_id(dirfd: usize, name: &CStr, flags: usize) -> Result<(u32, u32, u64), i32> {
++    const STATX_INO: usize = 0x100;
++    let mut b = [0u64; 32]; // struct statx is 256 bytes
++    let r = unsafe {
++        sysc::syscall5(
++            sysc::STATX,
++            dirfd,
++            name.as_ptr().expose_provenance(),
++            flags,
++            STATX_INO,
++            b.as_mut_ptr().expose_provenance(),
++        )
++    };
++    sysc::ret(r)?;
++    let ino = b[4]; // stx_ino at offset 32
++    let dev = b[17]; // stx_dev_major (u32) at 136, stx_dev_minor at 140
++    Ok((dev as u32, (dev >> 32) as u32, ino))
++}
++
++/// Rebuild the cwd by walking `..` up to `/`, finding each directory's name
++/// in its parent by device and inode. Every step is relative to an open
++/// directory fd, so the path length doesn't matter.
++fn getcwd_walk() -> io::Result<PathBuf> {
++    const AT_FDCWD: usize = (-100isize) as usize;
++    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
++    const AT_EMPTY_PATH: usize = 0x1000;
++    const O_DIR: usize = 0o2000000 /* CLOEXEC */ | sysc::O_DIRECTORY as usize;
++    let err = |e: i32| io::Error::from_raw_os_error(e);
++    let open_at = |dirfd: usize, name: &CStr| -> io::Result<usize> {
++        sysc::ret(unsafe { sysc::syscall4(sysc::OPENAT, dirfd, name.as_ptr().expose_provenance(), O_DIR, 0) })
++            .map_err(err)
++    };
++    let close = |fd: usize| unsafe {
++        sysc::syscall1(sysc::CLOSE, fd);
++    };
++    let root = file_id(AT_FDCWD, c"/", 0).map_err(err)?;
++    let mut cur = open_at(AT_FDCWD, c".")?;
++    let mut cur_id = file_id(cur, c"", AT_EMPTY_PATH).map_err(err)?;
++    let mut parts: Vec<Vec<u8>> = Vec::new();
++    let result = (|| -> io::Result<()> {
++        while cur_id != root {
++            let parent = open_at(cur, c"..")?;
++            close(cur);
++            cur = parent;
++            let mut found = None;
++            let mut buf = [0u8; 4096];
++            'scan: loop {
++                let n = sysc::ret(unsafe {
++                    sysc::syscall3(sysc::GETDENTS64, parent, buf.as_mut_ptr().expose_provenance(), buf.len())
++                })
++                .map_err(err)?;
++                if n == 0 {
++                    break;
++                }
++                let mut off = 0;
++                while off < n {
++                    let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
++                    let entry = &buf[off + 19..off + reclen];
++                    off += reclen;
++                    let Ok(name) = CStr::from_bytes_until_nul(entry) else { continue };
++                    if matches!(name.to_bytes(), b"." | b"..") {
++                        continue;
++                    }
++                    if file_id(parent, name, AT_SYMLINK_NOFOLLOW) == Ok(cur_id) {
++                        found = Some(name.to_bytes().to_vec());
++                        break 'scan;
++                    }
++                }
++            }
++            parts.push(found.ok_or_else(|| err(2))?); // ENOENT: cwd was removed
++            cur_id = file_id(parent, c"", AT_EMPTY_PATH).map_err(err)?;
++        }
++        Ok(())
++    })();
++    close(cur);
++    result?;
++    let mut path = Vec::new();
++    for part in parts.iter().rev() {
++        path.push(b'/');
++        path.extend_from_slice(part);
++    }
++    if path.is_empty() {
++        path.push(b'/');
++    }
++    Ok(PathBuf::from(os_string_from_bytes(&path)))
 +}
 +
 +pub fn chdir(path: &path::Path) -> io::Result<()> {
 +    let p = cstr(path)?;
-+    let r = unsafe { sysc::syscall1(sysc::CHDIR, p.as_ptr() as usize) };
++    let r = unsafe { sysc::syscall1(sysc::CHDIR, p.as_ptr().expose_provenance()) };
 +    sysc::ret(r).map(|_| ()).map_err(io::Error::from_raw_os_error)
 +}
 +
@@ -11844,8 +12702,8 @@ index 000000000..b19f4ae5c
 +    let mut buf = [0u8; 4096];
 +    let r = unsafe {
 +        sysc::readlink(
-+            link.as_ptr() as usize,
-+            buf.as_mut_ptr() as usize,
++            link.as_ptr().expose_provenance(),
++            buf.as_mut_ptr().expose_provenance(),
 +            buf.len(),
 +        )
 +    };
@@ -11857,7 +12715,7 @@ index 000000000..b19f4ae5c
 +}
 +
 +pub fn temp_dir() -> PathBuf {
-+    PathBuf::from("/tmp")
++    crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 +}
 +
 +pub fn home_dir() -> Option<PathBuf> {
@@ -12185,26 +13043,40 @@ index 000000000..71206ace8
 +}
 diff --git a/library/std/src/sys/pal/fullrust/time.rs b/library/std/src/sys/pal/fullrust/time.rs
 new file mode 100644
-index 000000000..8e4c583c5
+index 000000000..6f4eb2376
 --- /dev/null
 +++ b/library/std/src/sys/pal/fullrust/time.rs
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,117 @@
 +use super::sysc;
 +use crate::time::Duration;
 +
 +#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 +pub struct Instant(Duration);
 +
-+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-+pub struct SystemTime(Duration);
++/// Seconds (signed, so before 1970 is representable) and nanoseconds
++/// (`0..1_000_000_000`) since the Unix epoch, like the unix backend's
++/// `Timespec`. Field order makes the derived ordering chronological.
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub struct SystemTime {
++    secs: i64,
++    nsec: u32,
++}
 +
-+pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
++impl crate::fmt::Debug for SystemTime {
++    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
++        f.debug_struct("SystemTime").field("tv_sec", &self.secs).field("tv_nsec", &self.nsec).finish()
++    }
++}
++
++pub const UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nsec: 0 };
++
++const NSEC_PER_SEC: u32 = 1_000_000_000;
 +
 +fn clock(id: usize) -> Duration {
 +    // struct timespec { i64 tv_sec; i64 tv_nsec; }
 +    let mut ts = [0i64; 2];
 +    unsafe {
-+        sysc::syscall2(sysc::CLOCK_GETTIME, id, ts.as_mut_ptr() as usize);
++        sysc::syscall2(sysc::CLOCK_GETTIME, id, ts.as_mut_ptr().expose_provenance());
 +    }
 +    Duration::new(ts[0] as u64, ts[1] as u32)
 +}
@@ -12228,37 +13100,68 @@ index 000000000..8e4c583c5
 +}
 +
 +impl SystemTime {
-+    // `fullrust` represents `SystemTime` as an unsigned offset from `UNIX_EPOCH`
-+    // (pre-epoch instants clamp to the epoch), so the minimum is the epoch itself.
-+    pub const MAX: SystemTime = SystemTime(Duration::MAX);
-+    pub const MIN: SystemTime = SystemTime(Duration::ZERO);
++    pub const MAX: SystemTime = SystemTime { secs: i64::MAX, nsec: NSEC_PER_SEC - 1 };
++    pub const MIN: SystemTime = SystemTime { secs: i64::MIN, nsec: 0 };
 +
 +    pub fn now() -> SystemTime {
-+        SystemTime(clock(0)) // CLOCK_REALTIME
++        // CLOCK_REALTIME
++        let mut ts = [0i64; 2];
++        unsafe {
++            sysc::syscall2(sysc::CLOCK_GETTIME, 0, ts.as_mut_ptr().expose_provenance());
++        }
++        SystemTime::new(ts[0], ts[1] as u32)
 +    }
 +
-+    /// Build a `SystemTime` from a `(seconds, nanoseconds)` pair measured against
-+    /// the Unix epoch (e.g. a `statx`/`timespec` field). This target represents
-+    /// `SystemTime` as an unsigned offset from `UNIX_EPOCH`, so pre-epoch instants
-+    /// (negative seconds) cannot be represented and clamp to the epoch.
++    /// From a `(seconds, nanoseconds)` pair against the Unix epoch (a
++    /// `statx`/`timespec` field); negative seconds are before 1970.
 +    pub(crate) fn new(secs: i64, nsecs: u32) -> SystemTime {
-+        if secs >= 0 {
-+            SystemTime(Duration::new(secs as u64, nsecs))
-+        } else {
-+            SystemTime(Duration::ZERO)
-+        }
++        SystemTime { secs: secs + (nsecs / NSEC_PER_SEC) as i64, nsec: nsecs % NSEC_PER_SEC }
++    }
++
++    /// `(seconds, nanoseconds)` for a `timespec`, e.g. `utimensat`.
++    pub(crate) fn to_timespec(&self) -> [i64; 2] {
++        [self.secs, self.nsec as i64]
 +    }
 +
 +    pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
-+        self.0.checked_sub(other.0).ok_or_else(|| other.0 - self.0)
++        if self >= other {
++            // Positive difference; fits a Duration (u64 seconds) even across
++            // the whole i64 range.
++            let (secs, nsec) = if self.nsec >= other.nsec {
++                ((self.secs as i128 - other.secs as i128) as u64, self.nsec - other.nsec)
++            } else {
++                (
++                    (self.secs as i128 - other.secs as i128 - 1) as u64,
++                    self.nsec + NSEC_PER_SEC - other.nsec,
++                )
++            };
++            Ok(Duration::new(secs, nsec))
++        } else {
++            match other.sub_time(self) {
++                Ok(d) => Err(d),
++                Err(d) => Ok(d),
++            }
++        }
 +    }
 +
 +    pub fn checked_add_duration(&self, other: &Duration) -> Option<SystemTime> {
-+        Some(SystemTime(self.0.checked_add(*other)?))
++        let mut secs = self.secs.checked_add_unsigned(other.as_secs())?;
++        let mut nsec = self.nsec + other.subsec_nanos();
++        if nsec >= NSEC_PER_SEC {
++            nsec -= NSEC_PER_SEC;
++            secs = secs.checked_add(1)?;
++        }
++        Some(SystemTime { secs, nsec })
 +    }
 +
 +    pub fn checked_sub_duration(&self, other: &Duration) -> Option<SystemTime> {
-+        Some(SystemTime(self.0.checked_sub(*other)?))
++        let mut secs = self.secs.checked_sub_unsigned(other.as_secs())?;
++        let mut nsec = self.nsec as i64 - other.subsec_nanos() as i64;
++        if nsec < 0 {
++            nsec += NSEC_PER_SEC as i64;
++            secs = secs.checked_sub(1)?;
++        }
++        Some(SystemTime { secs, nsec: nsec as u32 })
 +    }
 +}
 diff --git a/library/std/src/sys/pal/fullrust/tls.rs b/library/std/src/sys/pal/fullrust/tls.rs
@@ -12642,10 +13545,10 @@ index 85228963b..2511a81da 100644
          pub use unix::{Pipe, pipe};
 diff --git a/library/std/src/sys/process/fullrust.rs b/library/std/src/sys/process/fullrust.rs
 new file mode 100644
-index 000000000..5bb781514
+index 000000000..6246456a4
 --- /dev/null
 +++ b/library/std/src/sys/process/fullrust.rs
-@@ -0,0 +1,971 @@
+@@ -0,0 +1,979 @@
 +//! Process spawning for the fullrust target, on raw Linux syscalls (no libc).
 +//!
 +//! `spawn` is the classic `fork` + `execve`, with the same child-side sequence
@@ -13043,6 +13946,14 @@ index 000000000..5bb781514
 +                    Theirs::Owned(pipe) => pipe.as_raw_fd(),
 +                    Theirs::Raw(fd) => *fd,
 +                };
++                // Already in place (e.g. the parent's fd 0 was closed, so the
++                // pipe landed on 0): dup2 would be a no-op that leaves
++                // close-on-exec set, so clear it instead, as the unix backend does.
++                if fd as usize == slot {
++                    const F_SETFD: usize = 2;
++                    try_sys!(sysc::syscall3(sysc::FCNTL, slot, F_SETFD, 0));
++                    continue;
++                }
 +                loop {
 +                    match sysc::ret(sysc::dup2(fd as usize, slot)) {
 +                        Err(EINTR) => continue,
@@ -13634,28 +14545,57 @@ index 121d3bc9d..4741033bf 100644
          use unsupported as imp;
 diff --git a/library/std/src/sys/random/fullrust.rs b/library/std/src/sys/random/fullrust.rs
 new file mode 100644
-index 000000000..8a52e503c
+index 000000000..5e46ecec3
 --- /dev/null
 +++ b/library/std/src/sys/random/fullrust.rs
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,48 @@
 +//! Randomness for the fullrust target: the `getrandom(2)` syscall directly
-+//! (no libc). Falls back to a fixed seed only if the syscall is unavailable,
-+//! which on any modern Linux kernel does not happen.
++//! (no libc). Where it is unavailable (ENOSYS / EPERM under some seccomp
++//! profiles or sandboxes), read `/dev/urandom` instead, as the unix backend
++//! does; if neither works, panic rather than hand out zeros (HashMap keys).
 +
 +use super::super::pal::sysc;
++
++const EINTR: i32 = 4;
 +
 +pub fn fill_bytes(mut bytes: &mut [u8]) {
 +    while !bytes.is_empty() {
 +        let r = unsafe {
-+            sysc::syscall3(sysc::GETRANDOM, bytes.as_mut_ptr() as usize, bytes.len(), 0)
++            sysc::syscall3(sysc::GETRANDOM, bytes.as_mut_ptr().expose_provenance(), bytes.len(), 0)
 +        };
 +        match sysc::ret(r) {
-+            Ok(0) => break,
-+            Ok(n) => bytes = &mut bytes[n..],
-+            Err(4) => continue, // EINTR
-+            Err(_) => break,
++            Ok(n) if n > 0 => bytes = &mut bytes[n..],
++            Err(EINTR) => continue,
++            _ => return urandom_fill(bytes),
 +        }
 +    }
++}
++
++fn urandom_fill(mut bytes: &mut [u8]) {
++    const AT_FDCWD: usize = (-100isize) as usize;
++    const O_RDONLY_CLOEXEC: usize = 0o2000000;
++    let fd = loop {
++        let r = unsafe {
++            sysc::syscall4(sysc::OPENAT, AT_FDCWD, c"/dev/urandom".as_ptr().expose_provenance(), O_RDONLY_CLOEXEC, 0)
++        };
++        match sysc::ret(r) {
++            Ok(fd) => break fd,
++            Err(EINTR) => continue,
++            Err(e) => panic!("failed to generate random data: getrandom and /dev/urandom unavailable (os error {e})"),
++        }
++    };
++    while !bytes.is_empty() {
++        let r = unsafe { sysc::syscall3(sysc::READ, fd, bytes.as_mut_ptr().expose_provenance(), bytes.len()) };
++        match sysc::ret(r) {
++            Ok(n) if n > 0 => bytes = &mut bytes[n..],
++            Err(EINTR) => continue,
++            r => {
++                unsafe { sysc::syscall1(sysc::CLOSE, fd) };
++                panic!("failed to read /dev/urandom: {r:?}");
++            }
++        }
++    }
++    unsafe { sysc::syscall1(sysc::CLOSE, fd) };
 +}
 diff --git a/library/std/src/sys/random/mod.rs b/library/std/src/sys/random/mod.rs
 index 91f72d073..0cbde602f 100644
@@ -13817,10 +14757,10 @@ index 74b5b72b1..d6f40a463 100644
          all(target_arch = "wasm32", target_feature = "atomics"),
 diff --git a/library/std/src/sys/thread/fullrust.rs b/library/std/src/sys/thread/fullrust.rs
 new file mode 100644
-index 000000000..2f041ebe0
+index 000000000..3e1fc023e
 --- /dev/null
 +++ b/library/std/src/sys/thread/fullrust.rs
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,588 @@
 +//! Native threads for the `fullrust` target.
 +//!
 +//! In Rust 1.91 the per-OS `Thread` implementation moved out of the platform
@@ -13919,7 +14859,6 @@ index 000000000..2f041ebe0
 +    // a stack overflow reports "thread '...' has overflowed its stack".
 +    let altstack = unsafe { stack_overflow::setup_thread(guard) };
 +    f();
-+    unsafe { stack_overflow::teardown_thread(altstack) };
 +    // Run this thread's `#[thread_local]` destructors and the runtime's
 +    // per-thread cleanup before we leave — the thread pointer is still valid here, so native
 +    // TLS access works. (`guard::enable` is a no-op for fullrust; std relies on
@@ -13928,6 +14867,9 @@ index 000000000..2f041ebe0
 +        crate::sys::thread_local::destructors::run();
 +    }
 +    crate::rt::thread_cleanup();
++    // Only now drop the alternate signal stack: a stack overflow inside a TLS
++    // destructor must still be reported, not die as a bare SIGSEGV.
++    unsafe { stack_overflow::teardown_thread(altstack) };
 +    // Tear down this thread's allocator heap last, once nothing else will
 +    // allocate: return its empty segments to the OS and abandon any still
 +    // holding blocks freed (or to be freed) by other threads.
@@ -14138,9 +15080,24 @@ index 000000000..2f041ebe0
 +}
 +
 +pub fn sleep(dur: Duration) {
-+    let ts = [dur.as_secs() as i64, dur.subsec_nanos() as i64];
-+    unsafe {
-+        sysc::nanosleep(&ts);
++    // As the unix backend: sleep in chunks of at most i64::MAX seconds (so
++    // `Duration::MAX` sleeps "forever" instead of failing with EINVAL), and
++    // resume with the remaining time when a signal handler interrupts us.
++    const EINTR: i32 = 4;
++    let mut secs = dur.as_secs();
++    let mut nsecs = dur.subsec_nanos() as i64;
++    while secs > 0 || nsecs > 0 {
++        let chunk = secs.min(i64::MAX as u64);
++        secs -= chunk;
++        let ts = [chunk as i64, nsecs];
++        let mut rem = [0i64; 2];
++        match sysc::ret(unsafe { sysc::nanosleep(&ts, &mut rem) }) {
++            Err(EINTR) => {
++                secs += rem[0] as u64;
++                nsecs = rem[1];
++            }
++            _ => nsecs = 0,
++        }
 +    }
 +}
 +
@@ -14151,16 +15108,245 @@ index 000000000..2f041ebe0
 +}
 +
 +pub fn available_parallelism() -> io::Result<NonZero<usize>> {
-+    // sched_getaffinity(0, sizeof(set), &set) then count the set CPU bits.
-+    let mut set = [0u64; 16]; // up to 1024 CPUs
-+    let r =
-+        unsafe { sysc::syscall3(sysc::SCHED_GETAFFINITY, 0, core::mem::size_of_val(&set), set.as_mut_ptr().expose_provenance()) };
-+    match sysc::ret(r) {
-+        Ok(_) => {
-+            let n: u32 = set.iter().map(|w| w.count_ones()).sum();
-+            Ok(NonZero::new(n.max(1) as usize).unwrap())
++    // sched_getaffinity(0, sizeof(set), &set) then count the set CPU bits. The
++    // kernel rejects a mask smaller than its possible-CPU count with EINVAL, so
++    // grow the buffer (128 bytes = 1024 CPUs, up to 64Ki CPUs).
++    const EINVAL: i32 = 22;
++    let mut words = 16;
++    let n = loop {
++        let mut set = crate::vec![0u64; words];
++        let r = unsafe {
++            sysc::syscall3(sysc::SCHED_GETAFFINITY, 0, words * 8, set.as_mut_ptr().expose_provenance())
++        };
++        match sysc::ret(r) {
++            Ok(_) => break set.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
++            Err(EINVAL) if words < 1024 => words *= 2,
++            Err(_) => break 1,
 +        }
-+        Err(_) => Ok(NonZero::new(1).unwrap()),
++    };
++    // Respect a cgroup CPU quota (containers), as the unix backend does.
++    let n = n.min(cgroups::quota().max(1));
++    Ok(NonZero::new(n.max(1)).unwrap())
++}
++
++// Taken verbatim from `sys::thread::unix` (pure std, no libc).
++mod cgroups {
++    //! Currently not covered
++    //! * cgroup v2 in non-standard mountpoints
++    //! * paths containing control characters or spaces, since those would be escaped in procfs
++    //!   output and we don't unescape
++
++    use crate::borrow::Cow;
++    use crate::ffi::OsString;
++    use crate::fs::{File, exists};
++    use crate::io::{BufRead, Read};
++    use crate::os::unix::ffi::OsStringExt;
++    use crate::path::{Path, PathBuf};
++    use crate::str::from_utf8;
++
++    #[derive(PartialEq)]
++    enum Cgroup {
++        V1,
++        V2,
++    }
++
++    /// Returns cgroup CPU quota in core-equivalents, rounded down or usize::MAX if the quota cannot
++    /// be determined or is not set.
++    pub(super) fn quota() -> usize {
++        let mut quota = usize::MAX;
++        if cfg!(miri) {
++            // Attempting to open a file fails under default flags due to isolation.
++            // And Miri does not have parallelism anyway.
++            return quota;
++        }
++
++        let _: Option<()> = try {
++            let mut buf = Vec::with_capacity(128);
++            // find our place in the cgroup hierarchy
++            File::open("/proc/self/cgroup").ok()?.read_to_end(&mut buf).ok()?;
++            let (cgroup_path, version) =
++                buf.split(|&c| c == b'\n').fold(None, |previous, line| {
++                    let mut fields = line.splitn(3, |&c| c == b':');
++                    // 2nd field is a list of controllers for v1 or empty for v2
++                    let version = match fields.nth(1) {
++                        Some(b"") => Cgroup::V2,
++                        Some(controllers)
++                            if from_utf8(controllers)
++                                .is_ok_and(|c| c.split(',').any(|c| c == "cpu")) =>
++                        {
++                            Cgroup::V1
++                        }
++                        _ => return previous,
++                    };
++
++                    // already-found v1 trumps v2 since it explicitly specifies its controllers
++                    if previous.is_some() && version == Cgroup::V2 {
++                        return previous;
++                    }
++
++                    let path = fields.last()?;
++                    // skip leading slash
++                    Some((path[1..].to_owned(), version))
++                })?;
++            let cgroup_path = PathBuf::from(OsString::from_vec(cgroup_path));
++
++            quota = match version {
++                Cgroup::V1 => quota_v1(cgroup_path),
++                Cgroup::V2 => quota_v2(cgroup_path),
++            };
++        };
++
++        quota
++    }
++
++    fn quota_v2(group_path: PathBuf) -> usize {
++        let mut quota = usize::MAX;
++
++        let mut path = PathBuf::with_capacity(128);
++        let mut read_buf = String::with_capacity(20);
++
++        // standard mount location defined in file-hierarchy(7) manpage
++        let cgroup_mount = "/sys/fs/cgroup";
++
++        path.push(cgroup_mount);
++        path.push(&group_path);
++
++        path.push("cgroup.controllers");
++
++        // skip if we're not looking at cgroup2
++        if matches!(exists(&path), Err(_) | Ok(false)) {
++            return usize::MAX;
++        };
++
++        path.pop();
++
++        let _: Option<()> = try {
++            while path.starts_with(cgroup_mount) {
++                path.push("cpu.max");
++
++                read_buf.clear();
++
++                if File::open(&path).and_then(|mut f| f.read_to_string(&mut read_buf)).is_ok() {
++                    let raw_quota = read_buf.lines().next()?;
++                    let mut raw_quota = raw_quota.split(' ');
++                    let limit = raw_quota.next()?;
++                    let period = raw_quota.next()?;
++                    match (limit.parse::<usize>(), period.parse::<usize>()) {
++                        (Ok(limit), Ok(period)) if period > 0 => {
++                            quota = quota.min(limit / period);
++                        }
++                        _ => {}
++                    }
++                }
++
++                path.pop(); // pop filename
++                path.pop(); // pop dir
++            }
++        };
++
++        quota
++    }
++
++    fn quota_v1(group_path: PathBuf) -> usize {
++        let mut quota = usize::MAX;
++        let mut path = PathBuf::with_capacity(128);
++        let mut read_buf = String::with_capacity(20);
++
++        // Hardcode commonly used locations mentioned in the cgroups(7) manpage
++        // if that doesn't work scan mountinfo and adjust `group_path` for bind-mounts
++        let mounts: &[fn(&Path) -> Option<(_, &Path)>] = &[
++            |p| Some((Cow::Borrowed("/sys/fs/cgroup/cpu"), p)),
++            |p| Some((Cow::Borrowed("/sys/fs/cgroup/cpu,cpuacct"), p)),
++            // this can be expensive on systems with tons of mountpoints
++            // but we only get to this point when /proc/self/cgroups explicitly indicated
++            // this process belongs to a cpu-controller cgroup v1 and the defaults didn't work
++            find_mountpoint,
++        ];
++
++        for mount in mounts {
++            let Some((mount, group_path)) = mount(&group_path) else { continue };
++
++            path.clear();
++            path.push(mount.as_ref());
++            path.push(&group_path);
++
++            // skip if we guessed the mount incorrectly
++            if matches!(exists(&path), Err(_) | Ok(false)) {
++                continue;
++            }
++
++            while path.starts_with(mount.as_ref()) {
++                let mut parse_file = |name| {
++                    path.push(name);
++                    read_buf.clear();
++
++                    let f = File::open(&path);
++                    path.pop(); // restore buffer before any early returns
++                    f.ok()?.read_to_string(&mut read_buf).ok()?;
++                    let parsed = read_buf.trim().parse::<usize>().ok()?;
++
++                    Some(parsed)
++                };
++
++                let limit = parse_file("cpu.cfs_quota_us");
++                let period = parse_file("cpu.cfs_period_us");
++
++                match (limit, period) {
++                    (Some(limit), Some(period)) if period > 0 => quota = quota.min(limit / period),
++                    _ => {}
++                }
++
++                path.pop();
++            }
++
++            // we passed the try_exists above so we should have traversed the correct hierarchy
++            // when reaching this line
++            break;
++        }
++
++        quota
++    }
++
++    /// Scan mountinfo for cgroup v1 mountpoint with a cpu controller
++    ///
++    /// If the cgroupfs is a bind mount then `group_path` is adjusted to skip
++    /// over the already-included prefix
++    fn find_mountpoint(group_path: &Path) -> Option<(Cow<'static, str>, &Path)> {
++        let mut reader = File::open_buffered("/proc/self/mountinfo").ok()?;
++        let mut line = String::with_capacity(256);
++        loop {
++            line.clear();
++            if reader.read_line(&mut line).ok()? == 0 {
++                break;
++            }
++
++            let line = line.trim();
++            let mut items = line.split(' ');
++
++            let sub_path = items.nth(3)?;
++            let mount_point = items.next()?;
++            let mount_opts = items.next_back()?;
++            let filesystem_type = items.nth_back(1)?;
++
++            if filesystem_type != "cgroup" || !mount_opts.split(',').any(|opt| opt == "cpu") {
++                // not a cgroup / not a cpu-controller
++                continue;
++            }
++
++            let sub_path = Path::new(sub_path).strip_prefix("/").ok()?;
++
++            if !group_path.starts_with(sub_path) {
++                // this is a bind-mount and the bound subdirectory
++                // does not contain the cgroup this process belongs to
++                continue;
++            }
++
++            let trimmed_group_path = group_path.strip_prefix(sub_path).ok()?;
++
++            return Some((Cow::Owned(mount_point.to_owned()), trimmed_group_path));
++        }
++
++        None
 +    }
 +}
 diff --git a/library/std/src/sys/thread/mod.rs b/library/std/src/sys/thread/mod.rs

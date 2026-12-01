@@ -1,0 +1,38 @@
+## resolv=resolv.conf
+short: OK n=1 uniq=1 [10.0.0.7] 0ms
+SHORT: OK n=1 uniq=1 [10.0.0.7] 0ms
+only: OK n=1 uniq=1 [10.0.0.9] 0ms
+redis: ERR Uncategorized failed to lookup address information: Name or service not known 0ms
+short.: ERR Uncategorized failed to lookup address information: Name or service not known 0ms
+big.test: OK n=60 uniq=60 [10.1.0.1,10.1.0.2,10.1.0.3,10.1.0.4] 2ms
+cname.test: OK n=2 uniq=2 [10.2.2.2,7.7.7.7] 0ms
+spoof.test: OK n=1 uniq=1 [6.6.6.6] 50ms
+spoofid.test: OK n=1 uniq=1 [10.3.3.3] 50ms
+spoofq.test: OK n=1 uniq=1 [10.3.3.3] 50ms
+spoofqr.test: OK n=1 uniq=1 [6.6.6.6] 50ms
+both.test: OK n=2 uniq=2 [2001:db8::6,10.6.6.6] 0ms
+v6only.test: OK n=1 uniq=1 [2001:db8::1] 0ms
+nodata.test: ERR Uncategorized failed to lookup address information: No address associated with hostname 0ms
+nx.test: ERR Uncategorized failed to lookup address information: Name or service not known 0ms
+sf1.test: OK n=1 uniq=1 [10.5.5.5] 0ms
+servfail.test: ERR Uncategorized failed to lookup address information: Temporary failure in name resolution 0ms
+refused.test: ERR Uncategorized failed to lookup address information: Temporary failure in name resolution 0ms
+ns2only.test: OK n=1 uniq=1 [10.4.4.4] 1001ms
+mixed.TEST: OK n=1 uniq=1 [10.7.7.7] 0ms
+a..b: ERR Uncategorized failed to lookup address information: Name or service not known 0ms
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.test: ERR Uncategorized failed to lookup address information: Name or service not known 0ms
+localhost: OK n=2 uniq=2 [::1,127.0.0.1] 0ms
+## resolv=resolv-refused.conf
+short: OK n=1 uniq=1 [10.0.0.7] 0ms
+both.test: OK n=2 uniq=2 [2001:db8::6,10.6.6.6] 0ms
+## resolv=resolv-blackhole.conf
+short: OK n=1 uniq=1 [10.0.0.7] 5005ms
+## resolv=resolv-blackhole-t1.conf
+both.test: OK n=2 uniq=2 [2001:db8::6,10.6.6.6] 1001ms
+## resolv=resolv-dead.conf
+both.test: ERR Uncategorized failed to lookup address information: Temporary failure in name resolution 2002ms
+## resolv=resolv-domain.conf
+short: OK n=1 uniq=1 [10.0.0.8] 0ms
+only.localdomain: OK n=1 uniq=1 [10.0.0.9] 0ms
+## resolv=resolv-none.conf
+both.test: OK n=2 uniq=2 [2001:db8::6,10.6.6.6] 0ms
