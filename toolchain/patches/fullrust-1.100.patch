@@ -9991,10 +9991,10 @@ index 000000000..47648bda1
 +}
 diff --git a/library/std/src/sys/pal/fullrust/heap.rs b/library/std/src/sys/pal/fullrust/heap.rs
 new file mode 100644
-index 000000000..da8bd67d6
+index 000000000..69a2eb0cb
 --- /dev/null
 +++ b/library/std/src/sys/pal/fullrust/heap.rs
-@@ -0,0 +1,1201 @@
+@@ -0,0 +1,1567 @@
 +//! A mimalloc-class global allocator for the fullrust target.
 +//!
 +//! The design follows mimalloc's "free-list sharding" model, adapted to a
@@ -10016,43 +10016,77 @@ index 000000000..da8bd67d6
 +//!     Because segments are 4 MiB-aligned, a block's segment (and its `kind`,
 +//!     stored in the header) is recovered from any block pointer by masking — so
 +//!     there is **no per-allocation header** and free routes with no size lookup.
-+//!     Objects above 512 KiB, or over-aligned requests that don't fit a tier,
-+//!     take a dedicated page-rounded `mmap`; page-aligned huge mappings are kept
-+//!     in a small per-thread reuse cache (`MADV_DONTNEED`'d, so they hold no RSS
-+//!     yet re-fault as zero) so repeated large-buffer churn avoids syscalls.
++//!     Objects above 512 KiB, or over-aligned requests above 512 KiB, take a
++//!     dedicated `mmap`; page-aligned huge mappings are kept in a small
++//!     per-thread reuse cache (`MADV_DONTNEED`'d, so they hold no RSS yet
++//!     re-fault as zero) so repeated large-buffer churn avoids syscalls.
 +//!
 +//!   * **Sharded free lists.** A page has a `free` list owned exclusively by the
 +//!     allocating thread (popped/pushed with no atomics) and an atomic
 +//!     `thread_free` list onto which *other* threads push when they free a block
-+//!     they don't own. The owner folds `thread_free` into `free` only when its
-+//!     local list runs dry — so cross-thread frees never contend the fast path.
++//!     they don't own. The owner folds `thread_free` into `free` when its local
++//!     list runs dry, or when told to (see *Remote-free notification*).
 +//!     Medium and large blocks live on the exact same sharded lists as small
 +//!     ones; the tier machinery is a single code path parameterized by `kind`.
++//!
++//!   * **Full pages and segments stay off the scan path.** A page that has no
++//!     block left to hand out moves from its class's `active` list to a `full`
++//!     list and comes back on the first free into it; likewise a segment with no
++//!     unused page slot moves to a `full_segs` list. Finding a page with space
++//!     or a free slot is therefore O(1) amortized, however many are full.
++//!
++//!   * **Remote-free notification.** A page sitting on the `full` list (or a
++//!     page of a class the owner no longer allocates) is never visited by the
++//!     allocation path, so a cross-thread free has to tell the owner about it.
++//!     The freer that turns a page's `thread_free` from empty to non-empty sets
++//!     that page's bit in the segment's `pending` mask and raises the owner
++//!     heap's `remote` flag; the owner's next slow-path allocation runs
++//!     `collect`, which folds exactly the pending pages, retires those that
++//!     became empty, and returns the rest to their `active` lists. Its cost is
++//!     the number of owned segments plus the number of pending pages.
 +//!
 +//!   * **Size classes.** 36 small classes (8 B, then 16 B-spaced, then geometric
 +//!     to 8 KiB), 16 medium (2 KiB-spaced to 128 KiB), 8 large (32 KiB-spaced to
 +//!     512 KiB). Every class above 8 B is a multiple of 16, so an allocation with
 +//!     `align <= 16` is served by class selection alone. An **over-aligned**
 +//!     request (`align > 16`) is routed to the smallest power-of-two class `>=`
-+//!     its rounded need: a power-of-two class is a multiple of the (power-of-two)
-+//!     alignment, and page bases are `>= 512 KiB`-aligned, so every block is
-+//!     correctly aligned with no per-object fixup.
++//!     its rounded need `c`. Blocks of a class sit at multiples of the block size
++//!     from their page base (64 KiB-aligned for small pages, 512 KiB for medium),
++//!     or, in a header-bearing page 0, at multiples of the block size from the
++//!     4 MiB-aligned segment base. Both bases are multiples of `c` (`c <= 8 KiB`
++//!     for small, `<= 128 KiB` for medium, `<= 512 KiB` for large), so every
++//!     block of a power-of-two class is `c`-aligned with no per-object fixup.
 +//!
 +//! Memory is returned to the OS when a page empties (`madvise(MADV_FREE)`, taking
 +//! care never to advise the segment header) and a fully-empty *owned* segment is
-+//! `munmap`ped, so for a single thread resident size tracks live bytes. A segment
-+//! *abandoned* by an exited thread whose blocks are later freed cross-thread is
-+//! reclaimed either on demand (the next thread to reclaim that kind, via
-+//! `reclaim_segment`) or when any thread exits (`scavenge_abandoned` folds and
-+//! unmaps emptied abandoned segments). Only in the absence of any further thread
-+//! exits *and* any further allocation of that kind can such a segment linger
-+//! (bounded by the peak number abandoned) — matching mimalloc's demand-driven
-+//! abandoned-segment reclamation.
++//! `munmap`ped, so for a single thread resident size tracks live bytes; pages
++//! emptied by cross-thread frees are retired the same way by `collect`. A thread
++//! that exits *abandons* its non-empty segments onto a global per-kind queue
++//! (after `MADV_DONTNEED`-ing their empty pages). A thread that runs out of
++//! owned space inspects a few abandoned segments and adopts at most one that
++//! has room for the class it wants; every thread exit also scavenges a bounded
++//! number of abandoned segments, unmapping those that became empty.
++//!
++//! # Lifetime invariants (what makes the concurrent parts sound)
++//!
++//!   1. A block handed out by a page keeps that page's `used > 0` until the
++//!      block is folded back by whoever owns the segment (or holds it detached
++//!      from the abandoned queue). A page is retired, and a segment unmapped,
++//!      only at `used == 0`, so a freer still pushing a block is never racing
++//!      the reuse of its page or the unmapping of its segment.
++//!   2. A freer that needs to touch the segment *after* its push (to notify)
++//!      first increments the segment's `pins` while its block still pins the
++//!      segment alive by (1). Every `munmap` of a segment waits for `pins == 0`.
++//!   3. A notifying freer reads `owner` while pinned. A thread exit stores a null
++//!      `owner` into each segment it gives up and then waits for `pins == 0`
++//!      before unmapping its `Heap`, so the `remote` flag a freer writes always
++//!      belongs to a live heap.
 +
 +use super::sysc;
 +use super::tls;
++use crate::cell::UnsafeCell;
 +use crate::ptr;
-+use crate::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
++use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 +
 +// --- geometry -------------------------------------------------------------
 +
@@ -10067,7 +10101,16 @@ index 000000000..da8bd67d6
 +/// Max pages in a segment (small kind: 64; page 0 is the header slot).
 +const MAX_PAGES: usize = SEGMENT_SIZE / (1 << SMALL_SHIFT); // 64
 +
++/// Granularity of in-memory layout (the segment header is rounded to it).
 +const OS_PAGE: usize = 4096;
++
++/// Granularity for every address or length handed to `munmap`/`madvise` that is
++/// not otherwise known to be page-aligned. The kernel page size is 4 KiB on
++/// x86, but 4/16/64 KiB on AArch64 (and the auxv `AT_PAGESZ` value is not
++/// exported by `tls`), so use the largest Linux page size, a multiple of all the
++/// others: a misaligned `munmap` fails with `EINVAL` (leaking the range) and a
++/// length rounded up by the kernel could advise away a neighbor's data.
++const MAX_OS_PAGE: usize = 64 * 1024;
 +
 +// Tier size boundaries (all recomputable from a `Layout`, so free stays
 +// header-free). `need = round_up(max(size,1), max(align,1))`.
@@ -10107,6 +10150,11 @@ index 000000000..da8bd67d6
 +    fn pages(self) -> usize {
 +        SEGMENT_SIZE >> self.shift()
 +    }
++    /// Number of usable page slots (63 / 8 / 1).
++    #[inline]
++    fn slots(self) -> u32 {
++        (self.pages() - self.first_page()) as u32
++    }
 +    #[inline]
 +    fn idx(self) -> usize {
 +        self as usize
@@ -10123,7 +10171,8 @@ index 000000000..da8bd67d6
 +
 +// --- size classes ---------------------------------------------------------
 +
-+/// Small classes (bytes). All but the first are multiples of 16.
++/// Small classes (bytes). All but the first are multiples of 16; the powers of
++/// two among them (16 .. 8192) also serve over-aligned requests.
 +const SMALL_CLASSES: [u32; 36] = [
 +    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640,
 +    768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
@@ -10223,8 +10272,19 @@ index 000000000..da8bd67d6
 +    Huge,
 +}
 +
-+#[inline]
++#[inline(always)]
 +fn route(size: usize, align: usize) -> Route {
++    // Hot case inline: for `align <= 16`, `need <= MAX_SMALL` exactly when
++    // `size <= MAX_SMALL` (MAX_SMALL is a multiple of `align`), so this is
++    // the first branch of `route_general` and agrees with it.
++    if align <= 16 && size <= MAX_SMALL {
++        return Route::Paged(Kind::Small, small_class_of(round_up(size.max(1), align.max(1))));
++    }
++    route_general(size, align)
++}
++
++#[inline(never)]
++fn route_general(size: usize, align: usize) -> Route {
 +    let need = round_up(size.max(1), align.max(1));
 +    if align <= 16 {
 +        if need <= MAX_SMALL {
@@ -10237,14 +10297,15 @@ index 000000000..da8bd67d6
 +            Route::Huge
 +        }
 +    } else {
-+        // Over-aligned: a power-of-two class is a multiple of the power-of-two
-+        // alignment, and page bases are >= 512 KiB-aligned, so the block is
-+        // aligned with no fixup. Tiny (<= 8 KiB) and giant (> 512 KiB)
-+        // over-aligned requests fall to the huge path.
++        // Over-aligned: a power-of-two class `c >= align` has every block
++        // `c`-aligned (see the module docs), so no fixup is needed. `c` is
++        // itself a class in each tier, so the class lookup returns exactly `c`.
 +        let c = need.next_power_of_two();
-+        if c > MAX_SMALL && c <= MED_MAX {
++        if c <= MAX_SMALL {
++            Route::Paged(Kind::Small, small_class_of(c))
++        } else if c <= MED_MAX {
 +            Route::Paged(Kind::Medium, med_class_of(c))
-+        } else if c > MED_MAX && c <= LARGE_MAX {
++        } else if c <= LARGE_MAX {
 +            Route::Paged(Kind::Large, large_class_of(c))
 +        } else {
 +            Route::Huge
@@ -10258,9 +10319,54 @@ index 000000000..da8bd67d6
 +// below adds the 4 MiB alignment on top.
 +use super::{madvise as os_madvise, mmap_anon as os_mmap, munmap as os_munmap};
 +
-+/// Map a fresh 4 MiB segment aligned to its size (over-map by one segment, then
-+/// trim the head and tail). Returns the aligned base, or null.
++/// `munmap` reporting success.
++#[inline]
++unsafe fn os_munmap_ok(addr: usize, len: usize) -> bool {
++    sysc::ret(unsafe { sysc::syscall2(sysc::MUNMAP, addr, len) }).is_ok()
++}
++
++/// Anonymous `mmap` of `len` bytes with an address hint (not `MAP_FIXED`: the
++/// kernel picks another place if the hinted range is taken). Returns the
++/// address, or 0.
++#[inline]
++fn os_mmap_hint(hint: usize, len: usize) -> usize {
++    let r = unsafe {
++        sysc::syscall6(
++            sysc::MMAP,
++            hint,
++            len,
++            sysc::PROT_READ | sysc::PROT_WRITE,
++            sysc::MAP_PRIVATE | sysc::MAP_ANONYMOUS,
++            usize::MAX, // fd = -1
++            0,
++        )
++    };
++    sysc::ret(r).unwrap_or(0)
++}
++
++/// Where the next segment is likely to map exactly-aligned: the aligned slot
++/// just below the last segment obtained (the kernel hands out mmap space
++/// top-down). Only a hint; races on it are harmless.
++static SEGMENT_HINT: AtomicUsize = AtomicUsize::new(0);
++
++/// Map a fresh 4 MiB segment aligned to its size. An exact-size mapping at the
++/// hinted address is tried first and kept if it came back aligned; otherwise
++/// over-map by one segment and trim the head and tail. Trying the exact size
++/// first matters on 32-bit targets, where a free 8 MiB range may not exist
++/// even when an aligned 4 MiB one does. Returns the aligned base, or null.
 +fn os_alloc_segment() -> *mut u8 {
++    let hint = SEGMENT_HINT.load(Ordering::Relaxed);
++    let a = os_mmap_hint(hint, SEGMENT_SIZE);
++    if a != 0 {
++        if a & SEGMENT_MASK == 0 {
++            if a >= SEGMENT_SIZE {
++                SEGMENT_HINT.store(a - SEGMENT_SIZE, Ordering::Relaxed);
++            }
++            return ptr::with_exposed_provenance_mut(a);
++        }
++        unsafe { os_munmap(a, SEGMENT_SIZE) };
++    }
++
 +    let over = SEGMENT_SIZE * 2;
 +    let raw = os_mmap(over);
 +    if raw.is_null() {
@@ -10275,6 +10381,9 @@ index 000000000..da8bd67d6
 +    let end = raw_addr + over;
 +    if end > tail {
 +        unsafe { os_munmap(tail, end - tail) };
++    }
++    if base_addr >= SEGMENT_SIZE {
++        SEGMENT_HINT.store(base_addr - SEGMENT_SIZE, Ordering::Relaxed);
 +    }
 +    ptr::with_exposed_provenance_mut(base_addr)
 +}
@@ -10305,6 +10414,8 @@ index 000000000..da8bd67d6
 +    block_size: u32,
 +    /// Unified class index (avoids re-deriving from `block_size`).
 +    class: u16,
++    /// Linked on the heap's `full` list for `class` rather than `active`.
++    in_full: bool,
 +    /// Links within the owning heap's per-class page list.
 +    next: *mut Page,
 +    prev: *mut Page,
@@ -10321,33 +10432,46 @@ index 000000000..da8bd67d6
 +    /// — including a cross-thread freer that masked a block pointer — recovers
 +    /// the page geometry without consulting the caller's `Layout`.
 +    kind: u8,
-+    /// Pages with `used > 0`. When this hits 0 the segment is fully free.
++    /// Linked on the heap's `full_segs` list (no unused page slot).
++    in_full: bool,
++    /// Pages with `block_size != 0`. When this hits 0 the segment is fully free.
 +    used_pages: u32,
++    /// Bit `i` set: page `i` received a cross-thread free onto an empty
++    /// `thread_free` that the owner has not yet collected.
++    pending: [AtomicU32; 2],
++    /// Cross-thread freers still touching this segment after their push
++    /// (lifetime invariant 2 in the module docs).
++    pins: AtomicU32,
 +    /// Link in the owning heap's per-kind segment list.
 +    next: *mut Segment,
 +    prev: *mut Segment,
-+    /// Link in the global per-kind abandoned-segment stack.
++    /// Link in the global per-kind abandoned-segment queue.
 +    abandoned_next: *mut Segment,
 +    pages: [Page; MAX_PAGES],
 +}
 +
 +/// Bytes at the front of a segment reserved for its header. No block is ever
-+/// placed here; computed once at compile time and rounded to an OS page so the
-+/// `MADV_FREE` on page 0 can start cleanly past it.
++/// placed here; computed once at compile time and rounded to an OS page.
 +const HEADER_SIZE: usize = round_up_const(core::mem::size_of::<Segment>(), OS_PAGE);
 +
 +const fn round_up_const(v: usize, to: usize) -> usize {
 +    (v + to - 1) & !(to - 1)
 +}
 +
-+/// A per-thread heap: per-class active page lists, plus the owned segments split
-+/// by kind. Created lazily on first allocation and reached via `%fs`.
++/// A per-thread heap: per-class page lists, plus the owned segments split by
++/// kind. Created lazily on first allocation and reached via `%fs`.
 +#[repr(C)]
 +struct Heap {
-+    /// Head page per unified size class (allocation tries this first).
++    /// Pages that may have a block to hand out, per unified size class; the
++    /// head is the one allocation tries first.
 +    active: [*mut Page; NUM_CLASSES],
-+    /// Owned segments, one doubly linked list per kind.
++    /// Pages found exhausted, per class. They return to `active` on a local
++    /// free into them or when `collect` folds a cross-thread free into them.
++    full: [*mut Page; NUM_CLASSES],
++    /// Owned segments with at least one unused page slot, per kind.
 +    segments: [*mut Segment; NUM_KINDS],
++    /// Owned segments with every page slot in use, per kind.
++    full_segs: [*mut Segment; NUM_KINDS],
 +    /// A small cache of fully-empty, still-committed segments per kind, kept for
 +    /// immediate reuse so a single-object alloc/free churn doesn't `munmap` and
 +    /// re-`mmap` its segment every cycle. Singly linked via `Segment::next`.
@@ -10361,6 +10485,8 @@ index 000000000..da8bd67d6
 +    huge_cache: [(usize, usize); HUGE_CACHE_N],
 +    /// Total bytes currently parked in `huge_cache` (bounds retention).
 +    huge_bytes: usize,
++    /// Set by cross-thread freers: some owned segment has `pending` pages.
++    remote: AtomicBool,
 +}
 +
 +/// Number of cached huge mappings retained per thread.
@@ -10372,6 +10498,12 @@ index 000000000..da8bd67d6
 +/// `munmap` behavior (0); medium/large retain a couple for churn. The bound is
 +/// `cap * 4 MiB * kinds` of committed VA per thread (worst case 16 MiB here).
 +const FREE_SEG_CAP: [u32; NUM_KINDS] = [0, 2, 2];
++
++/// Abandoned segments a thread inspects per attempt to adopt one, and per
++/// kind at thread exit when scavenging emptied ones. Bounds the work (each
++/// inspection is a fold over at most 64 pages) whatever the queue length.
++const RECLAIM_TRIES: usize = 4;
++const SCAVENGE_TRIES: usize = 8;
 +
 +// --- segment / page helpers ----------------------------------------------
 +
@@ -10396,15 +10528,208 @@ index 000000000..da8bd67d6
 +    }
 +}
 +
++/// Drop the physical memory of empty page slot `i` (its virtual range stays
++/// mapped for reuse). For the header-bearing page 0, start past the header,
++/// never advising it.
++unsafe fn page_discard(seg: *mut Segment, i: usize, kind: Kind, advice: usize) {
++    let seg_addr = (seg as *mut u8).addr();
++    let page_size = 1usize << kind.shift();
++    let end = seg_addr + (i + 1) * page_size;
++    let start =
++        if i == 0 { round_up(seg_addr + HEADER_SIZE, MAX_OS_PAGE) } else { seg_addr + i * page_size };
++    if start < end {
++        unsafe { os_madvise(start, end - start, advice) };
++    }
++}
++
++/// Fold `page`'s cross-thread frees into its local free list. Caller owns
++/// the page's segment (or holds it detached from the abandoned queue).
++/// Returns whether anything was folded.
++#[inline]
++unsafe fn page_fold(page: &mut Page) -> bool {
++    if page.thread_free.load(Ordering::Relaxed).is_null() {
++        return false;
++    }
++    let tf = page.thread_free.swap(ptr::null_mut(), Ordering::Acquire);
++    if tf.is_null() {
++        return false;
++    }
++    // Count the adopted chain so `used` stays exact (those blocks were handed
++    // out but their frees haven't been subtracted yet).
++    let mut n: u32 = 0;
++    let mut node = tf;
++    let mut last = tf;
++    while !node.is_null() {
++        n += 1;
++        last = node;
++        node = unsafe { (*node).next };
++    }
++    page.used -= n;
++    unsafe { (*last).next = page.free };
++    page.free = tf;
++    true
++}
++
++/// Wait until no cross-thread freer is still finishing a notification on `s`.
++fn wait_unpinned(s: &Segment) {
++    let mut spins = 0u32;
++    while s.pins.load(Ordering::SeqCst) != 0 {
++        spins += 1;
++        if spins < 128 {
++            core::hint::spin_loop();
++        } else if spins < 1024 {
++            // The freer was preempted inside its few-instruction window.
++            unsafe { sysc::syscall1(sysc::SCHED_YIELD, 0) };
++        } else {
++            // sched_yield never lets a lower-priority thread run (SCHED_FIFO
++            // waiter, preempted SCHED_OTHER freer on the same CPU): sleep.
++            // (After a raw fork() a pin of a thread that no longer exists
++            // never drops; allocating in such a child is unsupported, as with
++            // any allocator lock held at fork time.)
++            let ts = [0i64, 100_000];
++            let mut rem = [0i64; 2];
++            unsafe { sysc::nanosleep(&ts, &mut rem) };
++        }
++    }
++}
++
++/// `munmap` a segment once no cross-thread freer is still finishing a
++/// notification on it (lifetime invariant 2). New pins cannot appear: the
++/// caller has established that no block of the segment is outstanding.
++unsafe fn segment_unmap(seg: *mut Segment) {
++    wait_unpinned(unsafe { &*seg });
++    unsafe { os_munmap((seg as *mut u8).addr(), SEGMENT_SIZE) };
++}
++
++// --- heap list maintenance -------------------------------------------------
++
++#[inline]
++unsafe fn page_list(heap: &mut Heap, page: &Page) -> *mut *mut Page {
++    let class = page.class as usize;
++    if page.in_full { &mut heap.full[class] } else { &mut heap.active[class] }
++}
++
++#[inline]
++unsafe fn page_unlink(heap: &mut Heap, pg: *mut Page) {
++    let page = unsafe { &mut *pg };
++    let head = unsafe { page_list(heap, page) };
++    if unsafe { *head } == pg {
++        unsafe { *head = page.next };
++    }
++    if !page.prev.is_null() {
++        unsafe { (*page.prev).next = page.next };
++    }
++    if !page.next.is_null() {
++        unsafe { (*page.next).prev = page.prev };
++    }
++    page.next = ptr::null_mut();
++    page.prev = ptr::null_mut();
++}
++
++#[inline]
++unsafe fn page_push_front(heap: &mut Heap, pg: *mut Page) {
++    let page = unsafe { &mut *pg };
++    let head = unsafe { page_list(heap, page) };
++    page.prev = ptr::null_mut();
++    page.next = unsafe { *head };
++    if !page.next.is_null() {
++        unsafe { (*page.next).prev = pg };
++    }
++    unsafe { *head = pg };
++}
++
++/// Move an exhausted page from its `active` list to its `full` list.
++#[inline]
++unsafe fn page_to_full(heap: &mut Heap, pg: *mut Page) {
++    unsafe { page_unlink(heap, pg) };
++    unsafe { (*pg).in_full = true };
++    unsafe { page_push_front(heap, pg) };
++}
++
++/// Move a page that regained a free block from `full` back to `active`, just
++/// behind the current head so the head keeps serving until it runs dry.
++#[cold]
++unsafe fn page_unfull(heap: &mut Heap, pg: *mut Page) {
++    unsafe { page_unlink(heap, pg) };
++    let page = unsafe { &mut *pg };
++    page.in_full = false;
++    let head = heap.active[page.class as usize];
++    if head.is_null() {
++        unsafe { page_push_front(heap, pg) };
++    } else {
++        page.prev = head;
++        page.next = unsafe { (*head).next };
++        if !page.next.is_null() {
++            unsafe { (*page.next).prev = pg };
++        }
++        unsafe { (*head).next = pg };
++    }
++}
++
++#[inline]
++unsafe fn seg_list(heap: &mut Heap, s: &Segment) -> *mut *mut Segment {
++    let ki = s.kind as usize;
++    if s.in_full { &mut heap.full_segs[ki] } else { &mut heap.segments[ki] }
++}
++
++unsafe fn seg_unlink(heap: &mut Heap, seg: *mut Segment) {
++    let s = unsafe { &mut *seg };
++    let head = unsafe { seg_list(heap, s) };
++    if unsafe { *head } == seg {
++        unsafe { *head = s.next };
++    }
++    if !s.prev.is_null() {
++        unsafe { (*s.prev).next = s.next };
++    }
++    if !s.next.is_null() {
++        unsafe { (*s.next).prev = s.prev };
++    }
++    s.next = ptr::null_mut();
++    s.prev = ptr::null_mut();
++}
++
++unsafe fn seg_push_front(heap: &mut Heap, seg: *mut Segment) {
++    let s = unsafe { &mut *seg };
++    let head = unsafe { seg_list(heap, s) };
++    s.prev = ptr::null_mut();
++    s.next = unsafe { *head };
++    if !s.next.is_null() {
++        unsafe { (*s.next).prev = seg };
++    }
++    unsafe { *head = seg };
++}
++
++/// Re-file a segment on `segments` or `full_segs` to match `used_pages`.
++unsafe fn seg_refile(heap: &mut Heap, seg: *mut Segment) {
++    let s = unsafe { &mut *seg };
++    let full = s.used_pages >= Kind::from_u8(s.kind).slots();
++    if full != s.in_full {
++        unsafe { seg_unlink(heap, seg) };
++        s.in_full = full;
++        unsafe { seg_push_front(heap, seg) };
++    }
++}
++
 +// --- the global allocator -------------------------------------------------
 +
-+/// Spinlock guarding the global abandoned-segment stacks (touched only on thread
-+/// exit and segment reclaim, both rare).
++/// Spinlock guarding the global abandoned-segment queues. Held only for O(1)
++/// queue operations; inspecting a segment happens after detaching it.
 +static ABANDON_LOCK: AtomicBool = AtomicBool::new(false);
-+/// One abandoned-segment stack per kind, so a thread reclaiming e.g. a medium
++
++struct AbandonedQueue {
++    head: *mut Segment,
++    tail: *mut Segment,
++    len: usize,
++}
++
++/// One abandoned-segment queue per kind, so a thread reclaiming e.g. a medium
 +/// segment never adopts a large one (their page geometry differs).
-+static ABANDONED: [AtomicPtr<Segment>; NUM_KINDS] =
-+    [const { AtomicPtr::new(ptr::null_mut()) }; NUM_KINDS];
++struct Abandoned(UnsafeCell<[AbandonedQueue; NUM_KINDS]>);
++// SAFETY: every access goes through `ABANDON_LOCK`.
++unsafe impl Sync for Abandoned {}
++static ABANDONED: Abandoned = Abandoned(UnsafeCell::new(
++    [const { AbandonedQueue { head: ptr::null_mut(), tail: ptr::null_mut(), len: 0 } }; NUM_KINDS],
++));
 +
 +#[inline]
 +fn lock_abandon() {
@@ -10420,6 +10745,56 @@ index 000000000..da8bd67d6
 +    ABANDON_LOCK.store(false, Ordering::Release);
 +}
 +
++/// Queue an ownerless segment: at the front (just abandoned, most likely to
++/// have room) or the back (inspected and found not useful right now).
++unsafe fn abandoned_push(seg: *mut Segment, back: bool) {
++    let s = unsafe { &mut *seg };
++    let ki = s.kind as usize;
++    s.abandoned_next = ptr::null_mut();
++    lock_abandon();
++    let q = unsafe { &mut (*ABANDONED.0.get())[ki] };
++    if back {
++        if q.tail.is_null() {
++            q.head = seg;
++        } else {
++            unsafe { (*q.tail).abandoned_next = seg };
++        }
++        q.tail = seg;
++    } else {
++        s.abandoned_next = q.head;
++        q.head = seg;
++        if q.tail.is_null() {
++            q.tail = seg;
++        }
++    }
++    q.len += 1;
++    unlock_abandon();
++}
++
++/// Detach the front abandoned segment of kind `ki`, or null. The caller then
++/// has exclusive use of it (cross-thread freers only push atomically).
++unsafe fn abandoned_pop(ki: usize) -> *mut Segment {
++    lock_abandon();
++    let q = unsafe { &mut (*ABANDONED.0.get())[ki] };
++    let seg = q.head;
++    if !seg.is_null() {
++        q.head = unsafe { (*seg).abandoned_next };
++        if q.head.is_null() {
++            q.tail = ptr::null_mut();
++        }
++        q.len -= 1;
++    }
++    unlock_abandon();
++    seg
++}
++
++fn abandoned_len(ki: usize) -> usize {
++    lock_abandon();
++    let n = unsafe { (*ABANDONED.0.get())[ki].len };
++    unlock_abandon();
++    n
++}
++
 +/// Return this thread's heap, creating it (from raw `mmap`, never the global
 +/// allocator) on first use.
 +#[inline]
@@ -10431,7 +10806,7 @@ index 000000000..da8bd67d6
 +#[cold]
 +fn heap_init() -> *mut Heap {
 +    // One or more OS pages hold the Heap struct; it is zero from a fresh mapping,
-+    // so all `active` heads and `segments` start null.
++    // so all list heads start null and `remote` false.
 +    let mem = os_mmap(round_up(core::mem::size_of::<Heap>(), OS_PAGE));
 +    if mem.is_null() {
 +        return ptr::null_mut();
@@ -10441,134 +10816,67 @@ index 000000000..da8bd67d6
 +    h
 +}
 +
-+/// Pop one block from a page, folding in cross-thread frees and bumping a fresh
-+/// block as needed. Returns null if the page is full.
++/// Pop one block from a page: from the local free list, else a never-used
++/// block, else from folded cross-thread frees. Returns null if the page is full.
 +#[inline]
 +unsafe fn page_alloc(p: *mut Page) -> *mut u8 {
 +    let page = unsafe { &mut *p };
-+    // Fast path: local free list.
 +    let b = page.free;
 +    if !b.is_null() {
 +        page.free = unsafe { (*b).next };
 +        page.used += 1;
 +        return b as *mut u8;
 +    }
-+    // Local list empty: adopt any cross-thread frees.
-+    let tf = page.thread_free.swap(ptr::null_mut(), Ordering::Acquire);
-+    if !tf.is_null() {
-+        // Count the adopted chain so `used` stays exact (those blocks were
-+        // handed out but their frees haven't been subtracted yet).
-+        let mut n: u32 = 0;
-+        let mut node = tf;
-+        while !node.is_null() {
-+            n += 1;
-+            node = unsafe { (*node).next };
-+        }
-+        page.used -= n;
-+        let head = tf;
-+        page.free = unsafe { (*head).next };
-+        page.used += 1;
-+        return head as *mut u8;
-+    }
-+    // Nothing freed: hand out a never-used block.
 +    if page.bump.addr() < page.bump_end.addr() {
 +        let b = page.bump;
 +        page.bump = unsafe { page.bump.add(page.block_size as usize) };
 +        page.used += 1;
 +        return b;
 +    }
-+    ptr::null_mut()
++    unsafe { page_alloc_folded(p) }
 +}
 +
-+/// Find a usable page slot in `h`'s `kind` segments (or a reclaimed/new segment)
-+/// and initialize it for `class`, linking it as the head of the class list.
-+#[cold]
-+unsafe fn heap_alloc_page(h: *mut Heap, kind: Kind, class: usize) -> *mut Page {
-+    let heap = unsafe { &mut *h };
-+    let bsize = class_size(class);
-+    let first = kind.first_page();
-+    let per = kind.pages();
-+
-+    loop {
-+        // Look for a free page slot (block_size == 0) in an owned segment. A
-+        // reclaimed segment may have *live* pages re-queued at any slot, so we
-+        // must take a genuinely free slot rather than assuming a fixed one.
-+        let mut seg = heap.segments[kind.idx()];
-+        while !seg.is_null() {
-+            let s = unsafe { &mut *seg };
-+            let mut i = first;
-+            while i < per {
-+                if s.pages[i].block_size == 0 {
-+                    return unsafe { init_page(seg, i, kind, class, bsize, h) };
-+                }
-+                i += 1;
-+            }
-+            seg = s.next;
-+        }
-+
-+        // No free slot in a live segment: reuse a cached empty segment (still
-+        // committed — no syscall) before touching the OS.
-+        let ki = kind.idx();
-+        let cached = heap.free_segs[ki];
-+        if !cached.is_null() {
-+            let s = unsafe { &mut *cached };
-+            heap.free_segs[ki] = s.next;
-+            heap.free_count[ki] -= 1;
-+            // Relink into the active segment list; all its pages are free.
-+            s.prev = ptr::null_mut();
-+            s.next = heap.segments[ki];
-+            if !s.next.is_null() {
-+                unsafe { (*s.next).prev = cached };
-+            }
-+            heap.segments[ki] = cached;
-+            continue; // rescan will find its free slots
-+        }
-+
-+        // Otherwise adopt an abandoned segment, else map a new one. Both link the
-+        // segment into `heap.segments[kind]`; loop back to claim a slot (a
-+        // reclaimed segment can be full, in which case we try again).
-+        let seg = unsafe { reclaim_segment(h, kind) };
-+        if seg.is_null() {
-+            let seg = unsafe { new_segment(h, kind) };
-+            if seg.is_null() {
-+                return ptr::null_mut();
-+            }
-+        }
++/// `page_alloc` once the local list and bump area are exhausted: adopt the
++/// cross-thread frees, if any.
++#[inline(never)]
++unsafe fn page_alloc_folded(p: *mut Page) -> *mut u8 {
++    let page = unsafe { &mut *p };
++    if !unsafe { page_fold(page) } {
++        return ptr::null_mut();
 +    }
++    let b = page.free;
++    page.free = unsafe { (*b).next };
++    page.used += 1;
++    b as *mut u8
 +}
 +
-+/// Initialize page slot `i` of `seg` for `class` and push it to the head of the
-+/// owning heap's class list.
++/// Initialize unused page slot `i` of `seg` for `class` and push it to the head
++/// of the owning heap's active list for that class.
 +#[inline]
 +unsafe fn init_page(
++    heap: &mut Heap,
 +    seg: *mut Segment,
 +    i: usize,
 +    kind: Kind,
 +    class: usize,
-+    bsize: u32,
-+    h: *mut Heap,
 +) -> *mut Page {
++    let bsize = class_size(class);
 +    let s = unsafe { &mut *seg };
 +    let (data_addr, blocks) = page_layout(seg, i, kind, bsize as usize);
 +    let pg = &mut s.pages[i] as *mut Page;
 +    let page = unsafe { &mut *pg };
 +    page.free = ptr::null_mut();
-+    page.thread_free = AtomicPtr::new(ptr::null_mut());
++    // No block of this slot is outstanding, so nobody can be pushing here.
++    page.thread_free.store(ptr::null_mut(), Ordering::Relaxed);
 +    page.bump = ptr::with_exposed_provenance_mut(data_addr);
 +    page.bump_end = ptr::with_exposed_provenance_mut(data_addr + blocks * bsize as usize);
 +    page.used = 0;
 +    page.block_size = bsize;
 +    page.class = class as u16;
++    page.in_full = false;
 +    s.used_pages += 1;
-+
-+    // Push to the head of the class list.
-+    let heap = unsafe { &mut *h };
-+    page.prev = ptr::null_mut();
-+    page.next = heap.active[class];
-+    if !page.next.is_null() {
-+        unsafe { (*page.next).prev = pg };
-+    }
-+    heap.active[class] = pg;
++    unsafe { seg_refile(heap, seg) };
++    unsafe { page_push_front(heap, pg) };
 +    pg
 +}
 +
@@ -10579,165 +10887,210 @@ index 000000000..da8bd67d6
 +    if base.is_null() {
 +        return ptr::null_mut();
 +    }
-+    // Fresh mapping is zero: all Page fields, used_pages, links start cleared.
++    // Fresh mapping is zero: all Page fields, counters, links start cleared.
 +    let seg = base as *mut Segment;
 +    let s = unsafe { &mut *seg };
 +    s.owner = AtomicPtr::new(h);
 +    s.kind = kind as u8;
++    s.in_full = false;
 +    s.used_pages = 0;
 +    s.abandoned_next = ptr::null_mut();
-+    // Link into the heap's per-kind segment list.
-+    let heap = unsafe { &mut *h };
-+    let ki = kind.idx();
-+    s.prev = ptr::null_mut();
-+    s.next = heap.segments[ki];
-+    if !s.next.is_null() {
-+        unsafe { (*s.next).prev = seg };
-+    }
-+    heap.segments[ki] = seg;
++    unsafe { seg_push_front(&mut *h, seg) };
 +    seg
 +}
 +
-+/// Try to take an abandoned `kind` segment off the global stack and adopt it
-+/// into `h`: re-own it, re-queue its live pages, and fold in cross-thread frees.
-+#[cold]
-+unsafe fn reclaim_segment(h: *mut Heap, kind: Kind) -> *mut Segment {
-+    let ki = kind.idx();
-+    lock_abandon();
-+    let seg = ABANDONED[ki].load(Ordering::Acquire);
-+    if seg.is_null() {
-+        unlock_abandon();
-+        return ptr::null_mut();
-+    }
++/// Fold every page of a segment nobody owns (detached from the abandoned queue,
++/// or being abandoned by its exiting owner), turn pages that became empty into
++/// unused slots, and recount `used_pages`, which is returned. If the segment
++/// stays alive, the emptied pages' memory is dropped with `MADV_DONTNEED`.
++unsafe fn ownerless_fold(seg: *mut Segment) -> u32 {
 +    let s = unsafe { &mut *seg };
-+    ABANDONED[ki].store(s.abandoned_next, Ordering::Release);
-+    unlock_abandon();
-+
-+    s.abandoned_next = ptr::null_mut();
-+    s.owner.store(h, Ordering::Release);
-+
-+    // Re-queue every live page into this heap's class lists and recount.
-+    let heap = unsafe { &mut *h };
-+    s.used_pages = 0;
-+    let first = kind.first_page();
-+    let per = kind.pages();
-+    let mut i = first;
-+    while i < per {
++    let kind = Kind::from_u8(s.kind);
++    // Clear stale notifications first: a freer arriving after this re-sets its
++    // bit, which the next owner's `collect` then handles. A read-modify-write
++    // (not a plain store): on AArch64 a SeqCst store does not keep the
++    // `thread_free` loads below from being performed before it, so a store
++    // could erase the bit of a push this fold never saw, stranding the page.
++    // The swap either observes that bit (and so the push) or precedes it.
++    s.pending[0].swap(0, Ordering::SeqCst);
++    s.pending[1].swap(0, Ordering::SeqCst);
++    let mut live = 0u32;
++    let mut emptied = 0u64;
++    let mut i = kind.first_page();
++    while i < kind.pages() {
 +        let pg = &mut s.pages[i] as *mut Page;
 +        let page = unsafe { &mut *pg };
 +        if page.block_size != 0 {
-+            // Fold cross-thread frees collected while abandoned.
-+            let tf = page.thread_free.swap(ptr::null_mut(), Ordering::Acquire);
-+            if !tf.is_null() {
-+                let mut n: u32 = 0;
-+                let mut node = tf;
-+                let mut last = tf;
-+                while !node.is_null() {
-+                    n += 1;
-+                    last = node;
-+                    node = unsafe { (*node).next };
-+                }
-+                page.used -= n;
-+                unsafe { (*last).next = page.free };
-+                page.free = tf;
-+            }
++            unsafe { page_fold(page) };
 +            if page.used == 0 {
-+                // Became fully free while abandoned: reset to an empty slot.
 +                page.block_size = 0;
 +                page.free = ptr::null_mut();
++                page.in_full = false;
++                emptied |= 1 << i;
 +            } else {
-+                s.used_pages += 1;
-+                let class = page.class as usize;
-+                page.prev = ptr::null_mut();
-+                page.next = heap.active[class];
-+                if !page.next.is_null() {
-+                    unsafe { (*page.next).prev = pg };
-+                }
-+                heap.active[class] = pg;
++                live += 1;
 +            }
 +        }
 +        i += 1;
 +    }
-+
-+    // Link the segment into the heap.
-+    s.prev = ptr::null_mut();
-+    s.next = heap.segments[ki];
-+    if !s.next.is_null() {
-+        unsafe { (*s.next).prev = seg };
++    s.used_pages = live;
++    if live != 0 {
++        while emptied != 0 {
++            let i = emptied.trailing_zeros() as usize;
++            emptied &= emptied - 1;
++            unsafe { page_discard(seg, i, kind, sysc::MADV_DONTNEED) };
++        }
 +    }
-+    heap.segments[ki] = seg;
-+    seg
++    live
 +}
 +
-+/// Walk the abandoned stack for `kind`, folding each segment's pending
-+/// cross-thread frees, and `munmap` any segment that has become fully empty
-+/// (splicing it out of the stack). Called at thread exit so that segments
-+/// abandoned by earlier-exited threads, whose blocks have since been freed
-+/// cross-thread, are returned to the OS instead of waiting for a future
-+/// same-kind allocation to reclaim them.
-+///
-+/// # Safety
-+/// All mutation of abandoned segments happens under `ABANDON_LOCK`, serialized
-+/// with `reclaim_segment`. A segment is only unmapped once its recomputed
-+/// `used_pages` is 0 — which, by the `used` accounting, means every outstanding
-+/// block has been folded, so no concurrent cross-thread freer is still touching
-+/// it (an in-flight free keeps its page's `used > 0` until its block is folded).
++/// Whether a detached abandoned segment would let `class` allocate without
++/// mapping: it has an unused page slot, or a page of `class` with a block left.
++unsafe fn segment_useful(seg: *mut Segment, kind: Kind, class: usize) -> bool {
++    let s = unsafe { &*seg };
++    if s.used_pages < kind.slots() {
++        return true;
++    }
++    let mut i = kind.first_page();
++    while i < kind.pages() {
++        let page = &s.pages[i];
++        if page.block_size != 0
++            && page.class as usize == class
++            && (!page.free.is_null() || page.bump.addr() < page.bump_end.addr())
++        {
++            return true;
++        }
++        i += 1;
++    }
++    false
++}
++
++/// Make detached, folded segment `seg` owned by `h`: link its live pages into
++/// the heap's class lists and the segment into the heap's segment lists.
++unsafe fn adopt_segment(h: *mut Heap, seg: *mut Segment) {
++    let heap = unsafe { &mut *h };
++    let s = unsafe { &mut *seg };
++    let kind = Kind::from_u8(s.kind);
++    // A freer that read the null owner before this store has already set its
++    // `pending` bit (it sets the bit before reading `owner`), so the `collect`
++    // requested below sees it; a freer reading after it notifies `h` itself.
++    s.owner.store(h, Ordering::SeqCst);
++    let mut i = kind.first_page();
++    while i < kind.pages() {
++        let pg = &mut s.pages[i] as *mut Page;
++        let page = unsafe { &mut *pg };
++        if page.block_size != 0 {
++            page.in_full = page.free.is_null() && page.bump.addr() >= page.bump_end.addr();
++            unsafe { page_push_front(heap, pg) };
++        }
++        i += 1;
++    }
++    s.in_full = s.used_pages >= kind.slots();
++    unsafe { seg_push_front(heap, seg) };
++    heap.remote.store(true, Ordering::Relaxed);
++}
++
++/// Inspect up to `RECLAIM_TRIES` abandoned `kind` segments, unmapping any that
++/// became empty, and adopt the first one useful for `class` into `h`. Segments
++/// inspected and not adopted go to the back of the queue so later attempts see
++/// different ones. Returns whether a segment was adopted.
++#[cold]
++unsafe fn reclaim_segment(h: *mut Heap, kind: Kind, class: usize) -> bool {
++    let ki = kind.idx();
++    let tries = abandoned_len(ki).min(RECLAIM_TRIES);
++    for _ in 0..tries {
++        let seg = unsafe { abandoned_pop(ki) };
++        if seg.is_null() {
++            break;
++        }
++        if unsafe { ownerless_fold(seg) } == 0 {
++            unsafe { segment_unmap(seg) };
++            continue;
++        }
++        if unsafe { segment_useful(seg, kind, class) } {
++            unsafe { adopt_segment(h, seg) };
++            return true;
++        }
++        unsafe { abandoned_push(seg, true) };
++    }
++    false
++}
++
++/// Fold and recount abandoned `kind` segments, `munmap`ping those that became
++/// fully empty. Called at thread exit so that segments emptied by cross-thread
++/// frees after their owner exited are returned to the OS even if no thread
++/// ever allocates that kind again. Round-robin (survivors go to the back), so
++/// repeated exits cover the queue; a pass stops after `SCAVENGE_TRIES`
++/// survivors, so its cost beyond the segments it frees is bounded.
 +#[cold]
 +unsafe fn scavenge_abandoned(kind: Kind) {
 +    let ki = kind.idx();
-+    let first = kind.first_page();
-+    let per = kind.pages();
-+    lock_abandon();
-+    let mut prev: *mut Segment = ptr::null_mut();
-+    let mut cur = ABANDONED[ki].load(Ordering::Acquire);
-+    while !cur.is_null() {
-+        let s = unsafe { &mut *cur };
-+        let next = s.abandoned_next;
-+
-+        // Fold every live page's cross-thread frees and recount.
-+        let mut live = 0u32;
-+        let mut i = first;
-+        while i < per {
-+            let pg = &mut s.pages[i];
-+            if pg.block_size != 0 {
-+                let tf = pg.thread_free.swap(ptr::null_mut(), Ordering::Acquire);
-+                if !tf.is_null() {
-+                    let mut n: u32 = 0;
-+                    let mut node = tf;
-+                    let mut last = tf;
-+                    while !node.is_null() {
-+                        n += 1;
-+                        last = node;
-+                        node = unsafe { (*node).next };
-+                    }
-+                    pg.used -= n;
-+                    unsafe { (*last).next = pg.free };
-+                    pg.free = tf;
-+                }
-+                if pg.used == 0 {
-+                    pg.block_size = 0;
-+                } else {
-+                    live += 1;
-+                }
-+            }
-+            i += 1;
++    let mut budget = abandoned_len(ki);
++    let mut survivors = 0;
++    while budget > 0 && survivors < SCAVENGE_TRIES {
++        budget -= 1;
++        let seg = unsafe { abandoned_pop(ki) };
++        if seg.is_null() {
++            break;
 +        }
-+        s.used_pages = live;
-+
-+        if live == 0 {
-+            // Splice out of the abandoned stack and return to the OS.
-+            if prev.is_null() {
-+                ABANDONED[ki].store(next, Ordering::Release);
-+            } else {
-+                unsafe { (*prev).abandoned_next = next };
-+            }
-+            unsafe { os_munmap((cur as *mut u8).addr(), SEGMENT_SIZE) };
++        if unsafe { ownerless_fold(seg) } == 0 {
++            unsafe { segment_unmap(seg) };
 +        } else {
-+            prev = cur;
++            survivors += 1;
++            unsafe { abandoned_push(seg, true) };
 +        }
-+        cur = next;
 +    }
-+    unlock_abandon();
++}
++
++/// Process cross-thread-free notifications for `h`: fold every pending page,
++/// retire pages that became empty, and move pages that regained space back to
++/// their `active` lists. Cost: one load per owned segment plus the work on
++/// pending pages.
++#[cold]
++unsafe fn collect(h: *mut Heap) {
++    let heap = unsafe { &mut *h };
++    // Clear the flag before reading the masks: a freer whose bit we miss
++    // raises the flag again after setting its bit (both `SeqCst`).
++    if !heap.remote.swap(false, Ordering::SeqCst) {
++        return;
++    }
++    for ki in 0..NUM_KINDS {
++        // `segments` first: collecting can only move a segment from
++        // `full_segs` to `segments`, never the other way.
++        for full in [false, true] {
++            let mut seg = if full { heap.full_segs[ki] } else { heap.segments[ki] };
++            while !seg.is_null() {
++                let next = unsafe { (*seg).next };
++                unsafe { collect_segment(heap, seg) };
++                seg = next;
++            }
++        }
++    }
++}
++
++unsafe fn collect_segment(heap: &mut Heap, seg: *mut Segment) {
++    for w in 0..2 {
++        let pending = unsafe { &(*seg).pending[w] };
++        if pending.load(Ordering::SeqCst) == 0 {
++            continue;
++        }
++        let mut m = pending.swap(0, Ordering::SeqCst);
++        while m != 0 {
++            let i = w * 32 + m.trailing_zeros() as usize;
++            m &= m - 1;
++            let pg = unsafe { &mut (*seg).pages[i] as *mut Page };
++            if unsafe { (*pg).block_size } == 0 || !unsafe { page_fold(&mut *pg) } {
++                continue;
++            }
++            if unsafe { (*pg).used } == 0 {
++                if unsafe { retire_page(heap, seg, i) } {
++                    return; // segment released
++                }
++            } else if unsafe { (*pg).in_full } {
++                unsafe { page_unfull(heap, pg) };
++            }
++        }
++    }
 +}
 +
 +/// Paged allocation for `kind`/`class`.
@@ -10747,55 +11100,83 @@ index 000000000..da8bd67d6
 +    if h.is_null() {
 +        return ptr::null_mut();
 +    }
-+    let heap = unsafe { &mut *h };
-+
-+    // Try the active page for this class.
-+    let head = heap.active[class];
++    let head = unsafe { (*h).active[class] };
 +    if !head.is_null() {
 +        let b = unsafe { page_alloc(head) };
 +        if !b.is_null() {
 +            return b;
 +        }
-+        // Active page full: scan the class list for one with space (folding in
-+        // cross-thread frees), and promote it to the head.
-+        let mut p = unsafe { (*head).next };
-+        while !p.is_null() {
-+            let b = unsafe { page_alloc(p) };
-+            if !b.is_null() {
-+                unsafe { promote(heap, class, p) };
-+                return b;
-+            }
-+            p = unsafe { (*p).next };
-+        }
 +    }
-+
-+    // No page with space: get a fresh one.
-+    let pg = unsafe { heap_alloc_page(h, kind, class) };
-+    if pg.is_null() {
-+        return ptr::null_mut();
-+    }
-+    unsafe { page_alloc(pg) }
++    unsafe { alloc_slow(h, kind, class) }
 +}
 +
-+/// Move page `p` to the head of its class list.
-+#[inline]
-+unsafe fn promote(heap: &mut Heap, class: usize, p: *mut Page) {
-+    if heap.active[class] == p {
-+        return;
++/// The active page for `class` is exhausted (or absent): process pending
++/// cross-thread frees, then try the other active pages (retiring exhausted
++/// ones to the full list), an unused page slot, a cached empty segment, an
++/// abandoned segment, and finally a new segment.
++#[cold]
++unsafe fn alloc_slow(h: *mut Heap, kind: Kind, class: usize) -> *mut u8 {
++    let heap = unsafe { &mut *h };
++    if heap.remote.load(Ordering::Relaxed) {
++        unsafe { collect(h) };
 +    }
-+    let page = unsafe { &mut *p };
-+    if !page.prev.is_null() {
-+        unsafe { (*page.prev).next = page.next };
++    let ki = kind.idx();
++    let mut tried_reclaim = false;
++    loop {
++        loop {
++            let p = heap.active[class];
++            if p.is_null() {
++                break;
++            }
++            let b = unsafe { page_alloc(p) };
++            if !b.is_null() {
++                return b;
++            }
++            unsafe { page_to_full(heap, p) };
++        }
++
++        let seg = heap.segments[ki];
++        if !seg.is_null() {
++            let s = unsafe { &mut *seg };
++            let mut i = kind.first_page();
++            while i < kind.pages() && s.pages[i].block_size != 0 {
++                i += 1;
++            }
++            if i < kind.pages() {
++                let pg = unsafe { init_page(heap, seg, i, kind, class) };
++                return unsafe { page_alloc(pg) };
++            }
++            // Unreachable: `segments` holds only segments with an unused slot.
++            debug_assert!(false, "segment on the free-slot list has no free slot");
++            unsafe { seg_unlink(heap, seg) };
++            s.in_full = true;
++            unsafe { seg_push_front(heap, seg) };
++            continue;
++        }
++
++        // Reuse a cached empty segment (still committed — no syscall).
++        let cached = heap.free_segs[ki];
++        if !cached.is_null() {
++            heap.free_segs[ki] = unsafe { (*cached).next };
++            heap.free_count[ki] -= 1;
++            unsafe { (*cached).in_full = false };
++            unsafe { seg_push_front(heap, cached) };
++            continue;
++        }
++
++        if !tried_reclaim {
++            tried_reclaim = true;
++            if unsafe { reclaim_segment(h, kind, class) } {
++                // Its pages of `class` with space are now at the head of the
++                // active list; its unused slots are on `segments`.
++                continue;
++            }
++        }
++
++        if unsafe { new_segment(h, kind) }.is_null() {
++            return ptr::null_mut();
++        }
 +    }
-+    if !page.next.is_null() {
-+        unsafe { (*page.next).prev = page.prev };
-+    }
-+    page.prev = ptr::null_mut();
-+    page.next = heap.active[class];
-+    if !page.next.is_null() {
-+        unsafe { (*page.next).prev = p };
-+    }
-+    heap.active[class] = p;
 +}
 +
 +/// Free a paged block back to its page. The block's segment (and thus its kind
@@ -10835,116 +11216,131 @@ index 000000000..da8bd67d6
 +        unsafe { (*b).next = page.free };
 +        page.free = b;
 +        page.used -= 1;
-+        if page.used == 0 {
-+            unsafe { retire_page(seg, i) };
++        if page.used == 0 || page.in_full {
++            unsafe { free_local_slow(&mut *owner, seg, i) };
 +        }
 +    } else {
-+        // Cross-thread (or abandoned-segment) free: push atomically.
-+        let page = unsafe { &*pg };
-+        let b = block as *mut Block;
-+        let mut head = page.thread_free.load(Ordering::Relaxed);
-+        loop {
-+            unsafe { (*b).next = head };
-+            match page.thread_free.compare_exchange_weak(
-+                head,
-+                b,
-+                Ordering::Release,
-+                Ordering::Relaxed,
-+            ) {
-+                Ok(_) => break,
-+                Err(h) => head = h,
-+            }
++        unsafe { free_remote(seg, i, block as *mut Block) };
++    }
++}
++
++/// Owner-thread free that emptied its page or landed in a full page.
++#[cold]
++unsafe fn free_local_slow(heap: &mut Heap, seg: *mut Segment, i: usize) {
++    let pg = unsafe { &mut (*seg).pages[i] as *mut Page };
++    if unsafe { (*pg).used } == 0 {
++        unsafe { retire_page(heap, seg, i) };
++    } else {
++        unsafe { page_unfull(heap, pg) };
++    }
++}
++
++/// Cross-thread (or abandoned-segment) free: push onto the page's atomic list.
++/// The push that makes the list non-empty also notifies the owner (see the
++/// module docs); it pins the segment first because, once the block is
++/// visible, the owner may fold it, empty the segment and try to unmap it.
++#[inline(never)]
++unsafe fn free_remote(seg: *mut Segment, i: usize, b: *mut Block) {
++    let s = unsafe { &*seg };
++    let page = &s.pages[i];
++    let mut head = page.thread_free.load(Ordering::Relaxed);
++    let mut pinned = false;
++    loop {
++        if head.is_null() && !pinned {
++            s.pins.fetch_add(1, Ordering::SeqCst);
++            pinned = true;
++        }
++        unsafe { (*b).next = head };
++        match page.thread_free.compare_exchange_weak(
++            head,
++            b,
++            Ordering::Release,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => break,
++            Err(h) => head = h,
++        }
++    }
++    if pinned {
++        if head.is_null() {
++            unsafe { notify_owner(s, i) };
++        }
++        s.pins.fetch_sub(1, Ordering::SeqCst);
++    }
++}
++
++#[cold]
++unsafe fn notify_owner(s: &Segment, i: usize) {
++    s.pending[i >> 5].fetch_or(1 << (i & 31), Ordering::SeqCst);
++    // Read `owner` only after setting the bit: an adopter stores `owner` before
++    // its first `collect` reads the bits, so either it sees our bit or we see
++    // it as owner. A heap read here outlives our pin only if its thread is not
++    // exiting (lifetime invariant 3).
++    let o = s.owner.load(Ordering::SeqCst);
++    if !o.is_null() {
++        // Skip the store (and the cache-line transfer) if the flag is already
++        // up: a `SeqCst` load seeing `true` is ordered after any `collect` that
++        // cleared it, so the next `collect` reads the masks after our bit.
++        let remote = unsafe { &(*o).remote };
++        if !remote.load(Ordering::SeqCst) {
++            remote.store(true, Ordering::SeqCst);
 +        }
 +    }
 +}
 +
-+/// A page just emptied (owner thread): drop its physical pages and mark the slot
-+/// reusable; if its segment is now fully empty, return the whole segment.
-+#[cold]
-+unsafe fn retire_page(seg: *mut Segment, i: usize) {
++/// A page just emptied (owner thread): unlink it, drop its physical pages and
++/// mark the slot reusable; if its segment is now fully empty, release the whole
++/// segment. Returns whether the segment was released.
++unsafe fn retire_page(heap: &mut Heap, seg: *mut Segment, i: usize) -> bool {
 +    let s = unsafe { &mut *seg };
 +    let kind = Kind::from_u8(s.kind);
-+    let pg = &mut s.pages[i];
-+    let class = pg.class as usize;
-+
-+    // Unlink from the class list.
-+    let me = s.owner.load(Ordering::Relaxed);
-+    if !me.is_null() {
-+        let heap = unsafe { &mut *me };
-+        if heap.active[class] == (pg as *mut Page) {
-+            heap.active[class] = pg.next;
-+        }
-+        if !pg.prev.is_null() {
-+            unsafe { (*pg.prev).next = pg.next };
-+        }
-+        if !pg.next.is_null() {
-+            unsafe { (*pg.next).prev = pg.prev };
-+        }
-+    }
-+    pg.next = ptr::null_mut();
-+    pg.prev = ptr::null_mut();
-+    pg.free = ptr::null_mut();
-+    pg.block_size = 0;
++    let pg = &mut s.pages[i] as *mut Page;
++    unsafe { page_unlink(heap, pg) };
++    let page = unsafe { &mut *pg };
++    page.free = ptr::null_mut();
++    page.block_size = 0;
++    page.in_full = false;
 +
 +    s.used_pages -= 1;
 +    if s.used_pages > 0 {
-+        // Segment still alive: drop just this page's physical memory; the virtual
-+        // range stays mapped for reuse. For the header-bearing page (0) start
-+        // past the header, never advising it.
-+        let seg_addr = (seg as *mut u8).addr();
-+        let page_size = 1usize << kind.shift();
-+        let (madv_addr, madv_len) = if i == 0 {
-+            let start = round_up(seg_addr + HEADER_SIZE, OS_PAGE);
-+            (start, (seg_addr + page_size) - start)
-+        } else {
-+            (seg_addr + i * page_size, page_size)
-+        };
-+        unsafe { os_madvise(madv_addr, madv_len, sysc::MADV_FREE) };
++        unsafe { seg_refile(heap, seg) };
++        unsafe { page_discard(seg, i, kind, sysc::MADV_FREE) };
++        false
 +    } else {
 +        // Whole segment empty: cache it (kept committed for fast reuse) or, past
 +        // the cache cap, return it to the OS.
-+        unsafe { release_segment(seg) };
++        unsafe { release_segment(heap, seg) };
++        true
 +    }
 +}
 +
 +/// Unlink a fully-empty segment from its heap; keep it in the per-kind empty
 +/// cache (committed, for immediate reuse) up to the cap, else `munmap` it.
 +#[cold]
-+unsafe fn release_segment(seg: *mut Segment) {
++unsafe fn release_segment(heap: &mut Heap, seg: *mut Segment) {
++    unsafe { seg_unlink(heap, seg) };
 +    let s = unsafe { &mut *seg };
-+    let owner = s.owner.load(Ordering::Relaxed);
-+    if !owner.is_null() {
-+        let heap = unsafe { &mut *owner };
-+        let ki = Kind::from_u8(s.kind).idx();
-+        if heap.segments[ki] == seg {
-+            heap.segments[ki] = s.next;
-+        }
-+        if !s.prev.is_null() {
-+            unsafe { (*s.prev).next = s.next };
-+        }
-+        if !s.next.is_null() {
-+            unsafe { (*s.next).prev = s.prev };
-+        }
-+        if heap.free_count[ki] < FREE_SEG_CAP[ki] {
-+            // Cache for reuse. Owner stays set; no other thread can reference a
-+            // fully-empty segment, so this is safe until thread exit / reuse.
-+            s.prev = ptr::null_mut();
-+            s.next = heap.free_segs[ki];
-+            heap.free_segs[ki] = seg;
-+            heap.free_count[ki] += 1;
-+            return;
-+        }
++    let ki = s.kind as usize;
++    if heap.free_count[ki] < FREE_SEG_CAP[ki] {
++        // Cache for reuse. Owner stays set; no block of it is outstanding.
++        s.next = heap.free_segs[ki];
++        heap.free_segs[ki] = seg;
++        heap.free_count[ki] += 1;
++        return;
 +    }
-+    unsafe { os_munmap((seg as *mut u8).addr(), SEGMENT_SIZE) };
++    unsafe { segment_unmap(seg) };
 +}
 +
 +// --- huge (dedicated mmap, with a per-thread reuse cache) -----------------
 +
 +/// Length of the dedicated mapping backing a huge/over-aligned allocation of
 +/// `size`. Recomputable from the `Layout` alone, so free needs no header.
++/// Rounded to `MAX_OS_PAGE` so the tail trim and `munmap` stay page-aligned
++/// whatever the kernel's page size (`size` is at least 512 KiB here, so this
++/// costs at most ~12% of address space and no RSS).
 +#[inline]
 +fn huge_len(size: usize) -> usize {
-+    round_up(size.max(1), OS_PAGE)
++    round_up(size.max(1), MAX_OS_PAGE)
 +}
 +
 +/// Take a cached huge mapping of exactly `len` bytes, or null. Cached mappings
@@ -11008,20 +11404,22 @@ index 000000000..da8bd67d6
 +        os_mmap(len)
 +    } else {
 +        // Over-map and trim to an `align`-aligned region of exactly `len`.
-+        let over = len + align;
++        let Some(over) = len.checked_add(align) else { return ptr::null_mut() };
 +        let raw = os_mmap(over);
 +        if raw.is_null() {
 +            return ptr::null_mut();
 +        }
 +        let raw_addr = raw.addr();
 +        let base = round_up(raw_addr, align);
-+        if base > raw_addr {
-+            unsafe { os_munmap(raw_addr, base - raw_addr) };
-+        }
 +        let end = raw_addr + over;
 +        let tail = base + len;
-+        if end > tail {
-+            unsafe { os_munmap(tail, end - tail) };
++        // `free_huge` unmaps exactly `[base, base + len)`, so a failed trim would
++        // leak the slack forever: give the whole mapping back and fail instead.
++        let head_ok = base == raw_addr || unsafe { os_munmap_ok(raw_addr, base - raw_addr) };
++        let tail_ok = head_ok && (end == tail || unsafe { os_munmap_ok(tail, end - tail) });
++        if !tail_ok {
++            unsafe { os_munmap(raw_addr, over) };
++            return ptr::null_mut();
 +        }
 +        ptr::with_exposed_provenance_mut(base)
 +    }
@@ -11104,7 +11502,7 @@ index 000000000..da8bd67d6
 +    // Reclaim segments abandoned by earlier-exited threads that have since been
 +    // emptied by cross-thread frees. Done unconditionally (even for a thread that
 +    // never allocated but freed others' blocks) so abandoned retention is bounded
-+    // by any thread exit, not only exits of threads that allocated.
++    // by thread exits, not only exits of threads that allocated.
 +    for ki in 0..NUM_KINDS {
 +        unsafe { scavenge_abandoned(Kind::from_u8(ki as u8)) };
 +    }
@@ -11116,66 +11514,34 @@ index 000000000..da8bd67d6
 +    let heap = unsafe { &mut *h };
 +
 +    for ki in 0..NUM_KINDS {
-+        let kind = Kind::from_u8(ki as u8);
-+        let first = kind.first_page();
-+        let per = kind.pages();
-+        let mut seg = heap.segments[ki];
-+        while !seg.is_null() {
-+            let s = unsafe { &mut *seg };
-+            let next = s.next;
-+
-+            // Recount live pages after folding in cross-thread frees.
-+            let mut live = 0u32;
-+            let mut i = first;
-+            while i < per {
-+                let pg = &mut s.pages[i];
-+                if pg.block_size != 0 {
-+                    let tf = pg.thread_free.swap(ptr::null_mut(), Ordering::Acquire);
-+                    if !tf.is_null() {
-+                        let mut n: u32 = 0;
-+                        let mut node = tf;
-+                        let mut last = tf;
-+                        while !node.is_null() {
-+                            n += 1;
-+                            last = node;
-+                            node = unsafe { (*node).next };
-+                        }
-+                        pg.used -= n;
-+                        unsafe { (*last).next = pg.free };
-+                        pg.free = tf;
-+                    }
-+                    if pg.used == 0 {
-+                        pg.block_size = 0;
-+                    } else {
-+                        live += 1;
-+                    }
-+                }
-+                i += 1;
-+            }
-+            s.used_pages = live;
-+
-+            if live == 0 {
-+                unsafe { os_munmap((seg as *mut u8).addr(), SEGMENT_SIZE) };
-+            } else {
-+                // Abandon: clear owner, push onto the global per-kind stack.
-+                s.owner.store(ptr::null_mut(), Ordering::Release);
++        for full in [false, true] {
++            let mut seg = if full { heap.full_segs[ki] } else { heap.segments[ki] };
++            while !seg.is_null() {
++                let s = unsafe { &mut *seg };
++                let next = s.next;
++                // Give up ownership, then wait out freers that may still be
++                // notifying this heap (lifetime invariant 3).
++                s.owner.store(ptr::null_mut(), Ordering::SeqCst);
++                wait_unpinned(s);
 +                s.next = ptr::null_mut();
 +                s.prev = ptr::null_mut();
-+                lock_abandon();
-+                s.abandoned_next = ABANDONED[ki].load(Ordering::Acquire);
-+                ABANDONED[ki].store(seg, Ordering::Release);
-+                unlock_abandon();
++                if unsafe { ownerless_fold(seg) } == 0 {
++                    unsafe { segment_unmap(seg) };
++                } else {
++                    unsafe { abandoned_push(seg, false) };
++                }
++                seg = next;
 +            }
-+            seg = next;
 +        }
 +        heap.segments[ki] = ptr::null_mut();
++        heap.full_segs[ki] = ptr::null_mut();
 +
-+        // Return the empty-segment cache to the OS (thread-private, so no other
-+        // thread can hold a pointer into these).
++        // Return the empty-segment cache to the OS. `segment_unmap` also waits
++        // out freers still notifying through these (their owner is this heap).
 +        let mut c = heap.free_segs[ki];
 +        while !c.is_null() {
 +            let next = unsafe { (*c).next };
-+            unsafe { os_munmap((c as *mut u8).addr(), SEGMENT_SIZE) };
++            unsafe { segment_unmap(c) };
 +            c = next;
 +        }
 +        heap.free_segs[ki] = ptr::null_mut();
